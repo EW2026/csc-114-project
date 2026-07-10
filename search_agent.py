@@ -11,7 +11,9 @@ actual type in review.py. All it does:
      correctly-categorized media library), then DuckDuckGo fills the remainder,
   2. download each candidate into staging/,
   3. skip anything too small or a byte-for-byte duplicate,
-  4. record it in the SQLAlchemy DB as 'pending' with its source URLs + searched type.
+  4. record it in the SQLAlchemy DB as 'pending' with its source URLs + searched type,
+  5. after the run, export the provenance (where every image came from) to the committable
+     image_sources.csv, so the sourcing record stays version-controlled automatically.
 
 Usage:
     python search_agent.py                 # prompt for total, search all types
@@ -36,6 +38,7 @@ from ddgs import DDGS
 from PIL import Image
 
 from db import CandidateImage, PENDING, get_session, init_db
+from sources import export_sources
 
 # Web titles/URLs can contain characters the Windows console codec (cp1252) can't encode;
 # printing one would otherwise crash a long crawl. Make stdout/stderr tolerant so a stray
@@ -659,6 +662,17 @@ def classify_pending(reclassify: bool = False) -> None:
     print("Done. Review them (with AI guesses) via:  python review.py")
 
 
+def _refresh_sources_csv() -> None:
+    """Sync the committable provenance file after a run, so every newly-found image's source is
+    captured in image_sources.csv without a manual step. Best-effort: a CSV write problem must
+    never fail the crawl or lose the staged images (they're safe in the DB regardless)."""
+    try:
+        export_sources()
+    except Exception as e:
+        print(f"(couldn't update image_sources.csv: {type(e).__name__}; run "
+              f"`python sources.py export` manually)")
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Stage candidate US-fighter images for manual review.")
     parser.add_argument("--limit", type=int, default=None,
@@ -683,6 +697,7 @@ def main(argv=None) -> None:
 
     if args.classify_pending or args.reclassify:
         classify_pending(reclassify=args.reclassify)
+        _refresh_sources_csv()
         return
 
     types = args.only or list(QUERIES_BY_TYPE)
@@ -750,6 +765,9 @@ def main(argv=None) -> None:
         print(f"   {atype}: {c + d}   (Commons {c}, DDG {d}){short}")
     if stalled_out:
         print(f"(DDG stopped early on the {args.stall}s stall timer.)")
+
+    # Keep the committable provenance record in sync with what was just staged.
+    _refresh_sources_csv()
     print("\nReview them with:  python review.py")
 
 
