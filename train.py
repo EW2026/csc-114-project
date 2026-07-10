@@ -20,21 +20,39 @@ import os
 
 os.environ.setdefault("KERAS_BACKEND", "torch")
 
+# Detect this machine's hardware ONCE (hardware.ensure() runs hardware.py in a subprocess on
+# first run to write hardware_config.json; afterwards it's a cheap JSON read). Do this and
+# apply the device policy BEFORE importing keras/torch: hiding an unsuitable GPU with
+# CUDA_VISIBLE_DEVICES only works before torch initializes CUDA. Every other module just
+# reads the cached JSON -- they never import torch/psutil to re-detect.
+import hardware
+
+HW = hardware.ensure()
+if not HW["use_gpu"]:
+    # No CUDA GPU, or it doesn't meet the minimum specs (VRAM / compute capability) ->
+    # hide it so keras-torch trains on the CPU instead of a slow/fragile GPU. "-1" (not "")
+    # is the value CUDA reliably reads as "no visible devices" -- an empty string is treated
+    # as unset on some torch/CUDA builds and the GPU stays visible.
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+# NB: the summary is printed from main(), NOT here -- module-level code re-runs in every
+# spawned DataLoader worker on Windows, which would print it once per worker.
+
 import argparse
 import csv
 import json
-import random
+import time
 from pathlib import Path
 
 import keras
 import numpy as np
+import torch
 from keras import layers
 from sklearn.model_selection import StratifiedKFold
-from torch.utils.data import ConcatDataset, DataLoader, Subset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
 from torchvision import datasets
 
 # Shared preprocessing / augmentation / balancing / logging.
-from common import IMG_SIZE, BATCH_SIZE, SEED, augmentation_layers, transform, balanced_indices
+from common import IMG_SIZE, SEED, augmentation_layers, transform, class_weights
 from db import save_training_run
 from visualize import LivePlotCallback, plot_kfold
 
@@ -43,28 +61,122 @@ DATA_DIR = HERE / "data"
 MODEL_PATH = HERE / "aircraft_classifier.keras"
 CLASSES_PATH = HERE / "aircraft_classes.json"
 
-# DataLoader parallelism for the (augmented, shuffled) TRAIN loaders: 5 workers -- about one
-# per P-core, leaving cores for the main/transfer thread + GPU feeding -- so CPU image prep
-# (letterbox + augment) doesn't starve the GPU. persistent_workers avoids respawning the
-# torch/keras import every epoch (Windows spawn); pin_memory speeds the CPU->GPU copy.
-LOADER_KWARGS = dict(num_workers=5, persistent_workers=True, pin_memory=True)
+# Batch size + DataLoader parallelism come from hardware detection now, not hardcoded numbers.
+BATCH_SIZE = HW["batch_size"]
 
 
 def int_target(label: int) -> np.int64:
     return np.int64(label)  # sparse categorical wants integer labels
 
 
-def load_datasets(batch_size: int = BATCH_SIZE, balance: bool = True):
-    train_ds = datasets.ImageFolder(DATA_DIR / "train", transform=transform, target_transform=int_target)
-    val_ds = datasets.ImageFolder(DATA_DIR / "val", transform=transform, target_transform=int_target)
-    print("Classes:", train_ds.classes)
+# --------------------------------------------------------------------------- #
+# In-RAM image cache: run the letterbox ONCE, then feed the GPU from RAM.
+# --------------------------------------------------------------------------- #
+class _CachedImages(Dataset):
+    """Preprocessed images held in RAM as uint8, yielded as float32 0-255 to match `transform`.
 
+    uint8 keeps the cache ~1/4 the size of float32 and halves the CPU->GPU copy; the per-item
+    .float() is trivial. Because each item is byte-for-byte what `transform` produced, the model,
+    evaluate.py and identify.py are all unchanged -- only *when* the resize happens moves.
+    """
+
+    def __init__(self, images_u8: torch.Tensor, targets: torch.Tensor):
+        self.images = images_u8          # (N, IMG_SIZE, IMG_SIZE, 3) uint8
+        self.targets = targets           # (N,) int64
+
+    def __len__(self):
+        return self.images.shape[0]
+
+    def __getitem__(self, i):
+        return self.images[i].float(), self.targets[i]
+
+
+def build_cache(base_ds, desc: str = "dataset") -> _CachedImages:
+    """Run the letterbox transform over `base_ds` ONCE (in parallel) into an in-RAM uint8 cache.
+
+    This is the fix for the input-bound pipeline: the expensive Lanczos letterbox runs a single
+    time here instead of being redone every epoch, so the GPU stops waiting on CPU image prep.
+    Built with the pinned worker pool for speed; training then reads from RAM (num_workers=0).
+    """
+    n = len(base_ds)
+    images = torch.empty((n, IMG_SIZE, IMG_SIZE, 3), dtype=torch.uint8)
+    targets = torch.empty(n, dtype=torch.int64)
+    # num_workers=0: this is a ONE-SHOT pass, and on Windows spawn each worker would re-import
+    # train.py (importing keras/torch) -- that startup tax dwarfs the few seconds of resizing.
+    loader = DataLoader(base_ds, batch_size=64, shuffle=False, num_workers=0)
+    t0, pos = time.perf_counter(), 0
+    for xb, yb in loader:
+        b = xb.shape[0]
+        images[pos:pos + b] = xb.to(torch.uint8)   # 0-255 floats -> uint8, lossless
+        targets[pos:pos + b] = yb
+        pos += b
+    mb = images.element_size() * images.nelement() / 1e6
+    print(f"  cached {n} {desc} images in {time.perf_counter() - t0:.1f}s ({mb:.0f} MB in RAM)")
+    return _CachedImages(images, targets)
+
+
+class _Weighted(Dataset):
+    """Wrap a (image, label) dataset to also yield a per-sample loss weight = weight_vec[label].
+
+    keras-torch doesn't accept `class_weight` with a DataLoader, so dynamic class balancing is
+    delivered as `sample_weight`: the loader yields 3-tuples (x, y, w) and keras scales each
+    sample's loss by w. Only the TRAIN loader is wrapped -- validation stays unweighted.
+    """
+
+    def __init__(self, base, weight_vec: np.ndarray):
+        self.base = base
+        self.weight_vec = weight_vec.astype("float32")
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, i):
+        x, y = self.base[i]
+        return x, y, torch.tensor(self.weight_vec[int(y)])
+
+
+def _cached_loader(cached_ds, indices=None, shuffle=True, class_weight=None) -> DataLoader:
+    """DataLoader over the in-RAM cache. num_workers=0 on purpose: the images are already resized
+    in RAM, so worker subprocesses would only add IPC and copy the whole cache into each worker
+    (Windows spawn) for no gain. pin_memory still overlaps the host->device copy. When
+    class_weight is given, samples carry that class's loss weight (dynamic balancing)."""
+    ds = cached_ds if indices is None else Subset(cached_ds, indices)
+    if class_weight is not None:
+        vec = np.array([class_weight[i] for i in range(len(class_weight))])
+        ds = _Weighted(ds, vec)
+    return DataLoader(ds, batch_size=BATCH_SIZE, shuffle=shuffle,
+                      num_workers=0, pin_memory=HW["pin_memory"])
+
+
+def _report_class_weights(classes, targets, weights) -> None:
+    counts = np.bincount([int(t) for t in targets], minlength=len(classes))
+    print("Dynamic class weights (all images kept; loss reweighted by inverse frequency):")
+    for i, name in enumerate(classes):
+        print(f"  {name:<6} {counts[i]:>4} imgs   weight {weights[i]:.3f}")
+
+
+def load_datasets(balance: bool = True):
+    """Cache train+val to RAM once, return (train_loader, val_loader).
+
+    balance=True -> keep every image and reweight the loss by inverse class frequency (dynamic
+    balancing, carried as per-sample weights on the train loader). balance=False -> no weighting.
+    Either way NO images are dropped. Validation is always unweighted.
+    """
+    train_base = datasets.ImageFolder(DATA_DIR / "train", transform=transform, target_transform=int_target)
+    val_base = datasets.ImageFolder(DATA_DIR / "val", transform=transform, target_transform=int_target)
+    classes = train_base.classes
+    print("Classes:", classes)
+
+    print("Caching images to RAM (one-time letterbox; no per-epoch resize afterwards):")
+    train_cache = build_cache(train_base, "train")
+    val_cache = build_cache(val_base, "val")
+
+    weights = None
     if balance:
-        print("Balancing classes for training:")
-        train_ds = Subset(train_ds, balanced_indices(train_ds))
-
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, **LOADER_KWARGS)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, pin_memory=True)
+        weights = class_weights(train_base.targets, len(classes))
+        _report_class_weights(classes, train_base.targets, weights)
+    train_loader = _cached_loader(train_cache, shuffle=True, class_weight=weights)
+    val_loader = _cached_loader(val_cache, shuffle=False)
     return train_loader, val_loader
 
 
@@ -163,21 +275,6 @@ def _write_history_csv(hist: dict, path: Path) -> None:
             w.writerow([i] + [hist[k][i] for k in keys])
 
 
-def _balanced_pool(targets):
-    """Return indices using an equal number of images from each class (undersample majority)."""
-    random.seed(SEED)
-    per_class: dict[int, list[int]] = {}
-    for idx, label in enumerate(targets):
-        per_class.setdefault(int(label), []).append(idx)
-    smallest = min(len(v) for v in per_class.values())
-    pool = []
-    for label in sorted(per_class):
-        idxs = per_class[label][:]
-        random.shuffle(idxs)
-        pool.extend(idxs[:smallest])
-    return np.array(pool), smallest
-
-
 def _param_snapshot(model) -> list[tuple[str, np.ndarray]]:
     """Copy the classifier head's weights/biases (the two Dense layers) to numpy.
 
@@ -230,30 +327,32 @@ def choose_folds(n_images: int) -> int:
 
 
 def cross_validate(folds: int | None = None, quick: bool = False, backbone: str = DEFAULT_BACKBONE,
-                   show: bool = True):
-    """Stratified k-fold CV on the whole dataset (train+val pooled), classes balanced equally.
+                   show: bool = True, balance: bool = True):
+    """Stratified k-fold CV on the whole dataset (train+val pooled), ALL images kept.
 
     folds=4 -> ~25% of images validated per fold; folds=3 -> ~33%. When folds is None it is
-    chosen automatically from the balanced image count (whichever divides more evenly). Each
-    fold trains a fresh model through BOTH phases (head, then fine-tune the top backbone
-    layers) -- matching the shipped model -- and validates on its held-out slice, giving a
-    mean +/- std accuracy. Fine-tuning every fold is slower but, with <100 images/class, the
-    honest estimate is worth it.
+    chosen automatically from the image count (whichever divides more evenly). Each fold trains
+    a fresh model through BOTH phases (head, then fine-tune the top backbone layers) -- matching
+    the shipped model -- and validates on its held-out slice, giving a mean +/- std accuracy.
+    balance=True reweights the loss by inverse class frequency (dynamic balancing, no images
+    dropped); the class weights are recomputed per fold from that fold's training split.
     """
-    train_ds = datasets.ImageFolder(DATA_DIR / "train", transform=transform, target_transform=int_target)
-    val_ds = datasets.ImageFolder(DATA_DIR / "val", transform=transform, target_transform=int_target)
-    classes = train_ds.classes
-    full = ConcatDataset([train_ds, val_ds])
-    targets = np.array(train_ds.targets + val_ds.targets)
+    train_base = datasets.ImageFolder(DATA_DIR / "train", transform=transform, target_transform=int_target)
+    val_base = datasets.ImageFolder(DATA_DIR / "val", transform=transform, target_transform=int_target)
+    classes = train_base.classes
+    targets = np.array([int(t) for t in (train_base.targets + val_base.targets)])
 
-    pool, per_class_n = _balanced_pool(targets)
-    pool_labels = targets[pool]
+    # Cache the pooled dataset to RAM ONCE and reuse it across every fold (previously each fold
+    # re-read and re-resized all images). Folds just index into the cached tensor.
+    print("Caching the pooled dataset to RAM once (reused across all folds):")
+    cache = build_cache(ConcatDataset([train_base, val_base]), "pooled")
+
     if folds is None:
-        folds = choose_folds(len(pool))
-        print(f"Auto-selected {folds} folds for {len(pool)} balanced images "
+        folds = choose_folds(len(targets))
+        print(f"Auto-selected {folds} folds for {len(targets)} images "
               f"(divides more evenly by {folds} than by {3 if folds == 4 else 4}).")
-    print(f"{folds}-fold CV on {backbone} -- classes balanced to {per_class_n} each "
-          f"({len(pool)} images, ~{100 // folds}% held out per fold):\n")
+    print(f"{folds}-fold CV on {backbone} -- ALL {len(targets)} images, ~{100 // folds}% held "
+          f"out per fold{', loss reweighted by class frequency' if balance else ''}:\n")
 
     head_epochs = 2 if quick else 40
     ft_epochs = 2 if quick else 100  # match the shipped model's cap so CV reflects the real run
@@ -261,12 +360,12 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
     accuracies, losses, epochs_each, reports = [], [], [], []
     # Live per-fold curves so you can watch CV progress. save_path=None so cross-validation
     # doesn't clobber the shipped model's multiclass_curves.png.
-    live = LivePlotCallback(save_path=None) if (show and LivePlotCallback) else None
-    for fold, (tr_i, va_i) in enumerate(skf.split(np.zeros(len(pool)), pool_labels), start=1):
-        train_idx = pool[tr_i].tolist()
-        val_idx = pool[va_i].tolist()
-        train_loader = DataLoader(Subset(full, train_idx), batch_size=BATCH_SIZE, shuffle=True, **LOADER_KWARGS)
-        val_loader = DataLoader(Subset(full, val_idx), batch_size=BATCH_SIZE, shuffle=False, pin_memory=True)
+    live = (LivePlotCallback(save_path=None, affinity=HW["plot_affinity"], class_names=classes)
+            if (show and LivePlotCallback) else None)
+    for fold, (tr_i, va_i) in enumerate(skf.split(np.zeros(len(targets)), targets), start=1):
+        cw = class_weights(targets[tr_i], len(classes)) if balance else None
+        train_loader = _cached_loader(cache, tr_i.tolist(), shuffle=True, class_weight=cw)
+        val_loader = _cached_loader(cache, va_i.tolist(), shuffle=False)
 
         model = get_model(num_classes=len(classes), backbone=backbone)  # fresh weights each fold
         pre = _param_snapshot(model)  # head at init, before this run
@@ -275,8 +374,8 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
         if live:
             live.new_fold(fold, folds)
         es1 = keras.callbacks.EarlyStopping(monitor="val_loss", patience=4, restore_best_weights=True)
-        h1 = model.fit(train_loader, validation_data=val_loader,
-                       epochs=head_epochs, callbacks=[es1] + ([live] if live else []), verbose=1)
+        h1 = model.fit(train_loader, validation_data=val_loader, epochs=head_epochs,
+                       callbacks=[es1] + ([live] if live else []), verbose=1)
         # Phase 2: fine-tune the top backbone layers -- exactly what the real model does,
         # so this CV estimate reflects the shipped model, not a head-only proxy.
         enable_finetuning(model)
@@ -291,12 +390,12 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
 
         head_e, ft_e = len(h1.history["loss"]), len(h2.history["loss"])
         epochs_run = head_e + ft_e
-        seen = len(train_idx) * epochs_run  # augmented views the model actually trained on
+        seen = len(tr_i) * epochs_run  # augmented views the model actually trained on
         rep = _weight_bias_report(pre, post)
         loss, acc = model.evaluate(val_loader, verbose=0)
 
         print(f"  Fold {fold}/{folds}: val_acc={acc:.3f}  val_loss={loss:.3f}  "
-              f"(train {len(train_idx)} unique / val {len(val_idx)})")
+              f"(train {len(tr_i)} unique / val {len(va_i)})")
         print(f"      epochs: {head_e} head + {ft_e} fine-tune = {epochs_run}   "
               f"augmented views seen: {seen:,}")
         print(f"      head weights |w|: {rep['w_pre']:.4f} -> {rep['w_post']:.4f}   avg |change|: {rep['w_delta']:.4f}")
@@ -321,7 +420,9 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Train the multi-class aircraft identifier.")
     parser.add_argument("--quick", action="store_true", help="smoke test: 2 head + 2 fine-tune epochs")
-    parser.add_argument("--no-balance", action="store_true", help="use all images, don't equalize classes")
+    parser.add_argument("--no-balance", action="store_true",
+                        help="train unweighted (default: keep all images and reweight the loss by "
+                             "inverse class frequency -- dynamic balancing)")
     parser.add_argument("--no-show", action="store_true",
                         help="don't open the live training-curves window (still saves the PNG)")
     parser.add_argument("--kfold", action="store_true",
@@ -333,13 +434,15 @@ def main(argv=None):
                         help=f"ImageNet feature extractor (default {DEFAULT_BACKBONE})")
     args = parser.parse_args(argv)
 
+    print(hardware.summary(HW))   # printed here (not at import) so it runs once, not per worker
+
     if not (DATA_DIR / "train").exists():
         print("No data/ found. Build it first:  python prepare_dataset.py")
         return
 
     if args.kfold:
         cross_validate(folds=args.folds, quick=args.quick, backbone=args.backbone,
-                       show=not args.no_show)
+                       show=not args.no_show, balance=not args.no_balance)
         return
 
     train_loader, val_loader = load_datasets(balance=not args.no_balance)
@@ -353,7 +456,9 @@ def main(argv=None):
 
     # One live-plot instance spans both phases so the curve is continuous (with a
     # "fine-tune" boundary line). EarlyStopping is fresh per phase.
-    live = None if args.no_show else LivePlotCallback(save_path=str(HERE / "multiclass_curves.png"))
+    live = (None if args.no_show else
+            LivePlotCallback(save_path=str(HERE / "multiclass_curves.png"),
+                             affinity=HW["plot_affinity"], class_names=classes))
     head_epochs = 2 if args.quick else 40
     ft_epochs = 2 if args.quick else 100  # raised from 40: let EarlyStopping stop it, not the cap
 
@@ -364,8 +469,8 @@ def main(argv=None):
         return cb
 
     print("\nPhase 1/2 -- training the classifier head (backbone frozen):")
-    h1 = model.fit(train_loader, validation_data=val_loader,
-                   epochs=head_epochs, callbacks=phase_callbacks())
+    h1 = model.fit(train_loader, validation_data=val_loader, epochs=head_epochs,
+                   callbacks=phase_callbacks())
 
     n_trainable = enable_finetuning(model)
     if live:
@@ -373,8 +478,8 @@ def main(argv=None):
     print(f"\nPhase 2/2 -- fine-tuning the top {BACKBONE_UNFREEZE} backbone layers "
           f"({n_trainable:,} trainable params) at LR {FINETUNE_LR:g}:")
     start = len(h1.history["loss"])  # continue epoch numbering for a seamless curve/log
-    h2 = model.fit(train_loader, validation_data=val_loader,
-                   initial_epoch=start, epochs=start + ft_epochs, callbacks=phase_callbacks())
+    h2 = model.fit(train_loader, validation_data=val_loader, initial_epoch=start,
+                   epochs=start + ft_epochs, callbacks=phase_callbacks())
 
     # Merge both phases -> one CSV + one DB run + one saved model.
     combined = {k: list(h1.history.get(k, [])) + list(h2.history.get(k, []))

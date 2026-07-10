@@ -89,6 +89,21 @@ def balanced_indices(image_folder) -> list[int]:
     return keep
 
 
+def class_weights(targets, n_classes: int | None = None) -> dict[int, float]:
+    """Inverse-frequency class weights (the sklearn 'balanced' formula): total / (n_classes * count_c).
+
+    The dynamic alternative to undersampling: keep EVERY image and reweight the loss so a rarer
+    class counts proportionally more per sample. Add more photos of any class -- or a whole new
+    class -- and the weights recompute themselves from the counts. Rarer -> larger weight; the
+    weights average to ~1.0. Returns {class_index: weight}.
+    """
+    labels = np.asarray([int(t) for t in targets])
+    n = n_classes if n_classes is not None else (int(labels.max()) + 1 if labels.size else 0)
+    counts = np.bincount(labels, minlength=n)
+    total = int(counts.sum())
+    return {c: (total / (n * counts[c])) if counts[c] else 0.0 for c in range(n)}
+
+
 # --------------------------------------------------------------------------- #
 # Training callback: record each epoch and save the run to the database at the end.
 # --------------------------------------------------------------------------- #
