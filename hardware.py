@@ -39,7 +39,6 @@ CONFIG_PATH = HERE / "hardware_config.json"
 # ancient GPU is slower and more fragile (OOM, unsupported kernels) than the CPU path.
 MIN_GPU_VRAM_GB = 4.0
 MIN_GPU_CAPABILITY = (6, 0)   # Pascal or newer (compute capability 6.0+)
-WORKER_CAP = 8                # never spawn more image-prep workers than this
 
 
 # --------------------------------------------------------------------------- #
@@ -256,37 +255,26 @@ def _refine_lpe(core_groups: dict, vendor: str) -> dict:
 # Deriving the pipeline settings
 # --------------------------------------------------------------------------- #
 def _core_plan(core_groups: dict, physical: int) -> dict:
-    """Assign CPU cores to the DataLoader workers and a spare core to the live plot.
+    """Assign CPU cores to the live-plot / system-monitor process.
 
-    Hybrid CPU: the workers run on the E-cores, each pinned to its own core, so the
-    P-cores stay free to run the main/training thread and feed the GPU. The live plot
-    gets a DEDICATED core that no worker touches -- the LP E-cores if the SoC has them,
-    otherwise a leftover E-core -- so dragging the window never steals time from image
-    prep. Non-hybrid CPU: every core is equal, so we don't pin anything and just leave
-    one core's worth of headroom for the main thread.
+    Training reads images from an in-RAM cache, so there are NO DataLoader workers -- the
+    E-cores sit idle during a run. They're also much faster than the LP-E cores, so the plot
+    process (which renders the dashboard + monitor and must stay smooth to drag) gets the
+    E-cores, while the P-cores stay clear for the main/GPU-feed thread and the LP-E cores are
+    left idle (too slow to render the dashboard well). Non-hybrid CPU: every core is equal, so
+    don't pin -- let the OS schedule.
 
-    Returns dataloader_workers (count), worker_affinity (list|None), plot_affinity (list|None).
+    Returns dataloader_workers (0 -- kept for config compatibility), worker_affinity (None,
+    no workers), and plot_affinity (the E-cores, or None on a non-hybrid CPU).
     """
     e_cpus = [c for group in core_groups["e_core_groups"] for c in group]
-    lpe_cpus = [c for group in core_groups["lpe_core_groups"] for c in group]
 
-    # Non-hybrid (or hybrid with no detectable E-cores): don't pin; let the OS schedule.
     if not core_groups["is_hybrid"] or not e_cpus:
-        n = min(WORKER_CAP, max(0, physical - 1))
-        return {"dataloader_workers": n, "worker_affinity": None, "plot_affinity": None}
+        return {"dataloader_workers": 0, "worker_affinity": None, "plot_affinity": None}
 
-    if lpe_cpus:
-        # LP E-cores are idle SoC-tile silicon -- perfect for the plot; workers get every E-core.
-        n = min(WORKER_CAP, len(e_cpus))
-        worker_cores = e_cpus[:n]
-        plot_cores = lpe_cpus
-    else:
-        # No LP E-cores: reserve at least one E-core for the plot, workers take the rest.
-        n = min(WORKER_CAP, max(1, len(e_cpus) - 1))
-        worker_cores = e_cpus[:n]
-        plot_cores = e_cpus[n:] or None   # leftover E-cores (None if workers used them all)
-
-    return {"dataloader_workers": n, "worker_affinity": worker_cores, "plot_affinity": plot_cores}
+    # Give the display the E-cores: idle (no workers) and faster than LP-E, so the OS parks the
+    # plot's render/GUI thread on a fast core instead of a sluggish SoC-tile one.
+    return {"dataloader_workers": 0, "worker_affinity": None, "plot_affinity": e_cpus}
 
 
 def _batch_size(use_gpu: bool, vram_gb: float) -> int:
