@@ -230,7 +230,11 @@ def get_model(num_classes: int, backbone: str = DEFAULT_BACKBONE, augment: bool 
 
 # Fine-tuning: after the head has learned on frozen features, unfreeze the top of the
 # backbone and keep training at a much lower LR so the features specialize to aircraft.
-BACKBONE_UNFREEZE = 30   # how many of the backbone's top layers become trainable
+# Raised 30 -> 60: the live backbone-change panel showed the top-30 barely moved and the
+# train/val gap stayed small (underfitting, not overfitting), so more of the backbone can be
+# let loose to specialize on aircraft without much overfit risk. (LR is still the throttle on
+# how fast they move -- if 60 layers still barely budge, the next lever is a higher FINETUNE_LR.)
+BACKBONE_UNFREEZE = 60   # how many of the backbone's top layers become trainable
 FINETUNE_LR = 1e-5       # low LR so pretrained weights nudge, not lurch
 
 
