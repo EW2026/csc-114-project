@@ -3,3 +3,26 @@
 # Machine-specific hardware detection cache -- regenerated per machine by hardware.ensure().
 # Committing it would make a fresh clone on different hardware read this machine's settings.
 hardware_config.json
+
+# --------------------------------------------------------------------------- #
+# Generated artifacts -- a clean clone ships only source + datasets (data/,
+# f14_binary/data/); everything below is (re)produced by running the pipeline.
+# --------------------------------------------------------------------------- #
+# Trained models
+*.keras
+*.h5
+*.pth
+# Class list written by train.py
+aircraft_classes.json
+# Databases (training-run log / candidate review)
+*.db
+# Training logs
+*_log.csv
+# Output plots produced by train.py / evaluate.py / visualize.py
+identifier_confusion.png
+kfold_results.png
+multiclass_curves.png
+training_curves.png
+run_*.png
+# Candidate-review staging area
+staging/
