@@ -15,22 +15,15 @@ Standalone: `python visualize.py` renders whatever training_log CSV it finds.
 
 import csv
 import json
-import time
 from pathlib import Path
 
+# liveplot_proc sets the Qt DPI env var and imports matplotlib, and is the single source of
+# truth for the palette + low-level plot helpers (kept keras-free so the live-plot subprocess
+# can import it without dragging in torch). Import it before we touch pyplot.
+from liveplot_proc import (TRAIN, VAL, INK, INK2, MUTED, GRID, AXIS, SURFACE,
+                           QUANTILE_LEVELS, _acc_key, _style_ax, _plot_metric, _plotter_loop)
 import matplotlib.pyplot as plt
 import numpy as np
-
-# Categorical colors from the dataviz reference palette (light surface), validated
-# colorblind-safe: blue vs. orange is the maximally separated pair.
-TRAIN = "#2a78d6"   # blue   -- slot 1
-VAL = "#eb6834"     # orange -- slot 8
-INK = "#0b0b0b"     # primary text
-INK2 = "#52514e"    # secondary text
-MUTED = "#898781"   # axis ticks / guides
-GRID = "#e1e0d9"    # hairline gridlines
-AXIS = "#c3c2b7"    # baseline / axis
-SURFACE = "#fcfcfb"  # chart surface
 
 HERE = Path(__file__).parent
 
@@ -52,48 +45,6 @@ def _to_history_dict(history):
             cols = [c for c in rows[0].keys() if c != "epoch"]
             return {c: [float(r[c]) for r in rows] for c in cols}
     raise TypeError(f"Unsupported history type: {type(history)!r}")
-
-
-def _acc_key(hist):
-    """Keras may name it 'accuracy' or 'binary_accuracy' -- find it either way."""
-    return next((k for k in hist if "acc" in k.lower() and not k.startswith("val_")), None)
-
-
-# --------------------------------------------------------------------------- #
-# Shared styling
-# --------------------------------------------------------------------------- #
-def _style_ax(ax):
-    ax.set_facecolor(SURFACE)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_color(AXIS)
-    ax.spines["bottom"].set_color(AXIS)
-    ax.tick_params(colors=MUTED, labelsize=9)
-    ax.grid(True, color=GRID, linewidth=0.8)
-    ax.set_axisbelow(True)
-
-
-def _plot_metric(ax, hist, train_key, val_key, title, ylabel, best="min"):
-    epochs = range(1, len(hist[train_key]) + 1)
-    ax.plot(epochs, hist[train_key], color=TRAIN, linewidth=2,
-            marker="o", markersize=4, label="train")
-
-    if val_key and val_key in hist:
-        vals = hist[val_key]
-        ax.plot(epochs, vals, color=VAL, linewidth=2,
-                marker="o", markersize=4, label="validation")
-        # Mark the epoch EarlyStopping would restore to (best val metric).
-        idx = int(np.argmin(vals)) if best == "min" else int(np.argmax(vals))
-        ax.axvline(idx + 1, color=MUTED, linewidth=1, linestyle=(0, (4, 3)), alpha=0.7)
-        ax.annotate(f"best {vals[idx]:.3f}", (idx + 1, vals[idx]),
-                    textcoords="offset points", xytext=(6, 8),
-                    color=INK2, fontsize=8, fontweight="bold")
-
-    ax.set_title(title, color=INK, fontsize=12, fontweight="bold", loc="left", pad=10)
-    ax.set_xlabel("epoch", color=INK2, fontsize=10)
-    ax.set_ylabel(ylabel, color=INK2, fontsize=10)
-    _style_ax(ax)
-    ax.legend(frameon=False, fontsize=9, labelcolor=INK2)
 
 
 # --------------------------------------------------------------------------- #
@@ -221,85 +172,216 @@ def plot_confusion_matrix(cm, labels, save_path="identifier_confusion.png", show
 
 
 # --------------------------------------------------------------------------- #
-# Public: live view during training
+# Public: live view during training (the plot loop lives in liveplot_proc)
 # --------------------------------------------------------------------------- #
 try:
+    import atexit
+    import multiprocessing as mp
+
     import keras
 
     class LivePlotCallback(keras.callbacks.Callback):
-        """Live loss + accuracy curves you can watch during training.
+        """Live 2x4 dashboard you can watch during training: loss, accuracy, and the
+        distribution of the classifier head's weights & biases (plus backbone drift once
+        fine-tuning starts).
 
-        Redraws are THROTTLED to at most once per `min_interval` seconds. A full matplotlib
-        clear+replot per epoch (plus tight_layout) is what made the old version crawl -- once
-        epochs get fast (e.g. with parallel data loading) the redraw dominated. We also set
-        fixed margins ONCE instead of re-running the expensive tight_layout every epoch.
-        `new_fold` resets the curve so cross-validation can reuse one window across folds.
+        The plot runs in a SEPARATE process (`_plotter_loop`) pinned to a spare core no worker
+        uses, so the window keeps its own event loop and stays smooth to drag no matter how busy
+        the training process and the DataLoader workers are. This callback forwards small per-step
+        summaries over a queue and never blocks training on the plot (a full queue drops a frame).
+
+        Every PER-STEP snapshot reduces the head's ~165k parameters to a handful of numbers --
+        9 percentiles for each weight/bias tensor, the 8 raw output biases, and one mean-|drift|
+        scalar for the fine-tuned backbone -- all computed on-device so only the scalars cross the
+        queue. `new_fold` resets everything so cross-validation reuses one window across folds.
         """
 
-        def __init__(self, save_path="training_curves.png", min_interval=0.5):
+        def __init__(self, save_path="training_curves.png", min_interval=0.3,
+                     figsize=(18, 8), affinity=None, class_names=None,
+                     track_params=True, snapshot_every=1, monitor=True, monitor_interval=0.5):
             super().__init__()
             self.save_path = save_path
-            self.min_interval = min_interval        # seconds between redraws (throttle)
-            self.hist = {}
-            self.fig = None
-            self._phase_boundary = None
-            self._suptitle = None
-            self._last_draw = 0.0
+            self.min_interval = min_interval        # seconds between redraws (throttle, in child)
+            self.figsize = figsize
+            self.class_names = list(class_names) if class_names else None
+            self.track_params = track_params        # snapshot head/backbone params each step
+            self.snapshot_every = max(1, int(snapshot_every))  # sample every Nth step
+            self.monitor = monitor                  # open the separate system-monitor window
+            self.monitor_interval = monitor_interval  # monitor refresh cadence (s); GPU capped at 1s
+            if affinity is None:
+                # Not told where to pin -> read the spare core from the cached hardware config
+                # (pure JSON, no torch). None there (or no cache) means "don't pin".
+                import hardware
+                affinity = (hardware.read() or {}).get("plot_affinity")
+            self.affinity = affinity
+            self._q = None
+            self._proc = None
+            self._reset_run_state()
 
+        # ---- parameter-tracking state ---------------------------------------------------- #
+        def _reset_run_state(self):
+            """Clear per-run tracking (called at init and on each new CV fold)."""
+            self._epoch = 0
+            self._steps_per_epoch = None
+            self._max_batch = 0
+            self._hidden_dense = None
+            self._output_dense = None
+            self._backbone = None
+            self._ft = False                        # has fine-tuning (phase 2) started?
+            self._bb_w_vars = self._bb_b_vars = None
+            self._bb_w_prev = self._bb_b_prev = None   # previous snapshot, for per-step change
+            self._q_levels = None
+
+        def _locate_layers(self):
+            """Find the head's two Dense layers and the backbone submodel on the current model."""
+            dense = [l for l in self.model.layers if l.__class__.__name__ == "Dense"]
+            self._hidden_dense = dense[0] if dense else None
+            self._output_dense = dense[-1] if dense else None
+            self._backbone = next((l for l in self.model.layers
+                                   if isinstance(l, keras.Model)), None)
+
+        def _quantiles(self, var):
+            """9 percentiles of a weight/bias tensor, computed on-device (torch).
+
+            .detach() is essential: the head's weights carry requires_grad during training, so
+            reducing them without detaching would build autograd graph and leak memory each step.
+            """
+            import torch
+            t = torch.as_tensor(keras.ops.convert_to_tensor(var)).detach().flatten().to(torch.float32)
+            return torch.quantile(t, self._q_levels.to(t.device)).tolist()
+
+        def _backbone_flat(self):
+            """Concatenated flattened CURRENT backbone weights & biases (detached float tensors)."""
+            import torch
+
+            def cat(vars_):
+                if not vars_:
+                    return None
+                parts = [torch.as_tensor(keras.ops.convert_to_tensor(v)).detach().flatten().to(torch.float32)
+                         for v in vars_]
+                return torch.cat(parts)
+
+            return cat(self._bb_w_vars), cat(self._bb_b_vars)
+
+        def _rate_quantiles(self, cur, prev):
+            """9 percentiles of |cur - prev| -- the per-parameter change since the last snapshot.
+
+            This is the backbone panels' signal: the median line tracks how fast the backbone is
+            still moving (rises at fine-tune, decays as it converges), the bands show whether a
+            few params move far more than the rest. Not cumulative, so it isn't a monotone curve.
+            """
+            import torch
+            if cur is None or prev is None or cur.numel() == 0:
+                return None
+            d = torch.abs(cur - prev)
+            return torch.quantile(d, self._q_levels.to(d.device)).tolist()
+
+        def _start_backbone_tracking(self):
+            """At fine-tune start: grab the backbone's trainable weight/bias vars and snapshot
+            their current values as the first 'previous' for per-step change tracking."""
+            import torch
+            self._bb_w_vars, self._bb_b_vars = [], []
+            if self._backbone is not None:
+                for var in self._backbone.trainable_weights:
+                    t = torch.as_tensor(keras.ops.convert_to_tensor(var))
+                    (self._bb_b_vars if t.ndim == 1 else self._bb_w_vars).append(var)
+            self._bb_w_prev, self._bb_b_prev = self._backbone_flat()
+
+        # ---- plot process ---------------------------------------------------------------- #
+        def _ensure_proc(self):
+            if self._proc is not None and self._proc.is_alive():
+                return
+            ctx = mp.get_context("spawn")
+            self._q = ctx.Queue(maxsize=2048)       # roomy: per-step param frames are tiny
+            self._proc = ctx.Process(
+                target=_plotter_loop,
+                args=(self._q, self.save_path, self.figsize, self.min_interval,
+                      self.affinity, self.monitor, self.monitor_interval),
+                daemon=True,                        # dies with the training process
+            )
+            self._proc.start()
+            atexit.register(self._shutdown)
+            if self.class_names:
+                self._send(("labels", self.class_names))
+
+        def _send(self, msg):
+            if self._q is None:
+                return
+            try:
+                self._q.put_nowait(msg)
+            except Exception:
+                pass  # queue full -> drop this frame; training must never block on the plot
+
+        # ---- keras hooks ----------------------------------------------------------------- #
         def on_train_begin(self, logs=None):
-            plt.ion()
-            if self.fig is None:  # reuse across phases (head -> fine-tune) for one continuous curve
-                self.fig, self.axes = plt.subplots(1, 2, figsize=(13, 4.6), facecolor=SURFACE)
-                # Fixed margins set ONCE -- avoids calling the pricey tight_layout every epoch.
-                self.fig.subplots_adjust(left=0.06, right=0.98, top=0.88, bottom=0.12, wspace=0.18)
+            self._ensure_proc()
+            if self.track_params:
+                import torch
+                self._locate_layers()               # re-locate on the current model (per fold/phase)
+                self._steps_per_epoch = (self.params or {}).get("steps")
+                self._q_levels = torch.tensor(QUANTILE_LEVELS, dtype=torch.float32)
+
+        def on_epoch_begin(self, epoch, logs=None):
+            self._epoch = epoch                     # continues across phases (initial_epoch)
+            self._max_batch = 0
 
         def new_fold(self, fold, folds):
-            """Reset the curve for a fresh cross-validation fold and title the window."""
-            self.hist = {}
-            self._phase_boundary = None
-            self._last_draw = 0.0
-            self._suptitle = f"Cross-validation -- fold {fold}/{folds}"
+            """Reset every curve for a fresh cross-validation fold and title the window."""
+            self._ensure_proc()
+            self._reset_run_state()
+            self._send(("new_fold", fold, folds))
 
         def mark_phase(self):
-            """Record the current epoch as a phase boundary (drawn as a dashed line)."""
-            self._phase_boundary = len(self.hist.get("loss", []))
+            """Record the current epoch as a phase boundary AND start backbone change tracking."""
+            if self.track_params:
+                self._start_backbone_tracking()     # first 'previous' = weights as fine-tuning begins
+                self._ft = True
+            self._send(("phase",))
 
-        def _redraw(self):
-            acc = _acc_key(self.hist)
-            for ax in self.axes:
-                ax.clear()
-            _plot_metric(self.axes[0], self.hist, "loss", "val_loss",
-                         "Loss", "loss", best="min")
-            if acc:
-                _plot_metric(self.axes[1], self.hist, acc, "val_" + acc,
-                             "Accuracy", "accuracy", best="max")
-            if self._phase_boundary:  # mark where fine-tuning began
-                for ax in self.axes:
-                    ax.axvline(self._phase_boundary + 0.5, color=INK2, linewidth=1.2,
-                               linestyle=(0, (2, 2)), alpha=0.8)
-                    ax.annotate("fine-tune", (self._phase_boundary + 0.5, ax.get_ylim()[1]),
-                                textcoords="offset points", xytext=(4, -10),
-                                color=INK2, fontsize=8, fontweight="bold")
-            if self._suptitle:
-                self.fig.suptitle(self._suptitle, color=INK, fontsize=12, fontweight="bold")
-            self.fig.canvas.draw()
-            self.fig.canvas.flush_events()
+        def on_train_batch_end(self, batch, logs=None):
+            if not (self.track_params and self._hidden_dense is not None):
+                return
+            self._max_batch = max(self._max_batch, batch + 1)
+            if batch % self.snapshot_every:
+                return
+            spe = self._steps_per_epoch or self._max_batch or 1
+            x = self._epoch + min(1.0, (batch + 1) / spe)   # fractional-epoch x
+            try:
+                hw = self._quantiles(self._hidden_dense.kernel)
+                hb = self._quantiles(self._hidden_dense.bias)
+                ow = self._quantiles(self._output_dense.kernel)
+                ob = keras.ops.convert_to_numpy(self._output_dense.bias).ravel().tolist()
+                bw = bb = None
+                if self._ft:                        # per-step change quantiles (vs last snapshot)
+                    cur_w, cur_b = self._backbone_flat()
+                    bw = self._rate_quantiles(cur_w, self._bb_w_prev)
+                    bb = self._rate_quantiles(cur_b, self._bb_b_prev)
+                    self._bb_w_prev, self._bb_b_prev = cur_w, cur_b
+                self._send(("params", x, hw, hb, ow, ob, bw, bb))
+            except Exception:
+                pass  # instrumentation must never break training
 
         def on_epoch_end(self, epoch, logs=None):
-            for k, v in (logs or {}).items():
-                self.hist.setdefault(k, []).append(float(v))
-            now = time.monotonic()
-            if self._last_draw and now - self._last_draw < self.min_interval:
-                return                       # throttle: skip this redraw, keep training fast
-            self._last_draw = now
-            self._redraw()
+            self._ensure_proc()
+            self._send(("epoch", {k: float(v) for k, v in (logs or {}).items()}))
 
         def on_train_end(self, logs=None):
-            self._redraw()                   # always show the final epoch, even if throttled
-            plt.ioff()
+            self._send(("save", self.save_path))
             if self.save_path:
-                self.fig.savefig(self.save_path, dpi=130, facecolor=SURFACE, bbox_inches="tight")
                 print(f"Saved {self.save_path}")
+
+        def _shutdown(self):
+            """Tell the plot process to flush its PNG and exit (runs at interpreter exit).
+
+            The child exits as soon as it processes "close", so join returns promptly in the
+            normal case; the generous timeout only matters if the process is still spawning
+            (importing matplotlib) when we ask it to close, so its final PNG isn't cut off.
+            """
+            if self._proc is not None and self._proc.is_alive():
+                self._send(("close",))
+                self._proc.join(timeout=10.0)
+                if self._proc.is_alive():
+                    self._proc.terminate()
 
 except ImportError:  # keras not importable -- plotting-only use is still fine
     LivePlotCallback = None
