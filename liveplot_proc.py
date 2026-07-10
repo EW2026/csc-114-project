@@ -253,8 +253,7 @@ def _draw_mem_bars(ax, ram, gpu):
     _style_ax(ax)
 
 
-def _plotter_loop(q, save_path, figsize, redraw_interval, affinity,
-                  show_monitor=True, monitor_interval=1.0):
+def _plotter_loop(q, save_path, figsize, redraw_interval, affinity):
     """Runs in a CHILD process: owns the matplotlib window and its own Qt event loop.
 
     The training process only ships small per-step summaries through the queue (epoch metrics
@@ -264,9 +263,10 @@ def _plotter_loop(q, save_path, figsize, redraw_interval, affinity,
     core no worker uses) so it never competes with the P-cores (GPU feed) or the E-cores
     (the data-loader workers).
 
-    The main window is a 2x4 grid: loss, accuracy, backbone weight-drift / bias-drift, then the
-    head's hidden weights / output weights / hidden biases / output biases. A second, optional
-    window (show_monitor) shows live per-core CPU bars grouped by tier plus RAM/GPU/VRAM.
+    The window is a 2x4 grid: loss, accuracy, backbone weight-change / bias-change, then the
+    head's hidden weights / output weights / hidden biases / output biases. (The system monitor
+    is a SEPARATE process -- see _monitor_loop -- so it renders in parallel and can't stutter
+    these redraws, nor they it.)
 
     Messages (tuples on the queue):
       ("epoch", logs) | ("phase",) | ("new_fold", i, n) | ("labels", names) |
@@ -291,44 +291,6 @@ def _plotter_loop(q, save_path, figsize, redraw_interval, affinity,
     # little per draw, but that's fine now the plot has its own process and throttled redraws.
     fig, axgrid = plt.subplots(2, 4, figsize=figsize, facecolor=SURFACE, layout="constrained")
     axes = axgrid.ravel()
-
-    # Optional SECOND window: live system monitor. Self-samples on its own ~1s timer and needs
-    # only psutil (+ nvidia-smi for GPU), so it stays independent of the training queue.
-    mon = None
-    if show_monitor:
-        try:
-            import psutil
-            import hardware
-            mon_cfg = hardware.read() or {}
-            psutil.cpu_percent(percpu=True)          # prime the baseline for the next call
-            mon_fig, (mon_cpu, mon_mem) = plt.subplots(
-                1, 2, figsize=(13, 4.2), facecolor=SURFACE, layout="constrained",
-                gridspec_kw={"width_ratios": [6, 1]})
-            try:
-                mon_fig.canvas.manager.set_window_title("System monitor")
-            except Exception:
-                pass
-            mon = (mon_fig, mon_cpu, mon_mem, mon_cfg, psutil)
-        except Exception:
-            mon = None                               # psutil missing -> just skip the monitor
-    mon_last = 0.0
-    gpu_cache = [None, 0.0]   # [last (util,used,total), last sample time]
-
-    def redraw_monitor(now):
-        mon_fig, mon_cpu, mon_mem, mon_cfg, psutil = mon
-        per = psutil.cpu_percent(percpu=True)   # averaged since the previous call (~monitor_interval)
-        ram = psutil.virtual_memory().percent
-        # nvidia-smi is a ~50-100ms subprocess, so sample the GPU at most once per second and
-        # reuse it between the faster CPU refreshes (its util barely resolves sub-second anyway).
-        if mon_cfg.get("has_cuda", True) and now - gpu_cache[1] >= 1.0:
-            gpu_cache[0], gpu_cache[1] = _gpu_stats(), now
-        gpu = gpu_cache[0]
-        mon_cpu.clear(); mon_mem.clear()
-        _draw_cpu_bars(mon_cpu, mon_cfg, per)
-        _draw_mem_bars(mon_mem, ram, gpu)
-        mon_fig.suptitle(mon_cfg.get("cpu_name") or "System monitor",
-                         color=INK, fontsize=11, fontweight="bold")
-        mon_fig.canvas.draw_idle()
 
     def redraw():
         for ax in axes:
@@ -421,25 +383,21 @@ def _plotter_loop(q, save_path, figsize, redraw_interval, affinity,
             redraw()
             last_draw, dirty = now, False
 
-        # System monitor ticks on its own cadence (default 0.5s), independent of training redraws.
-        if mon is not None and plt.fignum_exists(mon[0].number) and now - mon_last >= monitor_interval:
-            try:
-                redraw_monitor(now)
-            except Exception:
-                pass
-            mon_last = now
-
         plt.pause(0.03)                       # service the GUI -> smooth dragging
         if not plt.fignum_exists(fig.number):
             return                            # user closed the (training) window
 
 
-def _run_standalone_monitor(interval=0.5):
-    """`python liveplot_proc.py` -- open just the live system monitor (no training run).
+def _monitor_loop(affinity=None, interval=0.5):
+    """The live system-monitor window on its own event loop.
 
-    Reads the cached hardware config for the tier layout, so it shows whatever tiers were
-    detected last (regenerate hardware_config.json to pick up the LP-E split). Refreshes every
-    `interval` seconds; GPU is polled at most once per second. Close the window to exit.
+    Runs as a SEPARATE process from the training dashboard (spawned by LivePlotCallback), pinned
+    to its own `affinity` cores, so a heavy dashboard redraw can never stutter the monitor and the
+    two render in parallel. Also the `python liveplot_proc.py` entry point.
+
+    Reads the cached hardware config for the tier layout (regenerate hardware_config.json to
+    update it). Refreshes every `interval` seconds; GPU is polled at most once per second. Close
+    the window to exit.
     """
     import time
     try:
@@ -448,6 +406,11 @@ def _run_standalone_monitor(interval=0.5):
     except Exception as exc:
         print("System monitor needs psutil:", exc)
         return
+    try:
+        if affinity:
+            psutil.Process().cpu_affinity(list(affinity))
+    except Exception:
+        pass  # affinity is best-effort
 
     cfg = hardware.read() or {}
     psutil.cpu_percent(percpu=True)           # prime the baseline
@@ -478,4 +441,6 @@ def _run_standalone_monitor(interval=0.5):
 
 
 if __name__ == "__main__":
-    _run_standalone_monitor()
+    # `python liveplot_proc.py` -- open the monitor standalone, pinned to the plot cores.
+    import hardware
+    _monitor_loop((hardware.read() or {}).get("plot_affinity"))

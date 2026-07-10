@@ -21,7 +21,8 @@ from pathlib import Path
 # truth for the palette + low-level plot helpers (kept keras-free so the live-plot subprocess
 # can import it without dragging in torch). Import it before we touch pyplot.
 from liveplot_proc import (TRAIN, VAL, INK, INK2, MUTED, GRID, AXIS, SURFACE,
-                           QUANTILE_LEVELS, _acc_key, _style_ax, _plot_metric, _plotter_loop)
+                           QUANTILE_LEVELS, _acc_key, _style_ax, _plot_metric,
+                           _plotter_loop, _monitor_loop)
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -215,7 +216,8 @@ try:
                 affinity = (hardware.read() or {}).get("plot_affinity")
             self.affinity = affinity
             self._q = None
-            self._proc = None
+            self._proc = None          # dashboard process
+            self._mon_proc = None      # system-monitor process (separate, so they don't fight)
             self._reset_run_state()
 
         # ---- parameter-tracking state ---------------------------------------------------- #
@@ -287,19 +289,36 @@ try:
                     (self._bb_b_vars if t.ndim == 1 else self._bb_w_vars).append(var)
             self._bb_w_prev, self._bb_b_prev = self._backbone_flat()
 
-        # ---- plot process ---------------------------------------------------------------- #
+        # ---- plot processes -------------------------------------------------------------- #
+        def _split_affinity(self):
+            """Split the plot cores between the dashboard and the (separate) monitor process.
+
+            The dashboard is the heavy one (8 growing panels) -- give it the bulk of the cores;
+            the monitor is light (a few dozen bars at ~1s) -- 2 cores are plenty. With enough
+            cores they run on DISJOINT E-cores, so neither can stutter the other; too few to
+            split and they just share.
+            """
+            cores = list(self.affinity or [])
+            if len(cores) >= 3:
+                return cores[:-2], cores[-2:]       # dashboard: the rest | monitor: last 2
+            return (cores or None), (cores or None)
+
         def _ensure_proc(self):
             if self._proc is not None and self._proc.is_alive():
                 return
             ctx = mp.get_context("spawn")
             self._q = ctx.Queue(maxsize=2048)       # roomy: per-step param frames are tiny
+            dash_aff, mon_aff = self._split_affinity()
             self._proc = ctx.Process(
                 target=_plotter_loop,
-                args=(self._q, self.save_path, self.figsize, self.min_interval,
-                      self.affinity, self.monitor, self.monitor_interval),
+                args=(self._q, self.save_path, self.figsize, self.min_interval, dash_aff),
                 daemon=True,                        # dies with the training process
             )
             self._proc.start()
+            if self.monitor and (self._mon_proc is None or not self._mon_proc.is_alive()):
+                self._mon_proc = ctx.Process(
+                    target=_monitor_loop, args=(mon_aff, self.monitor_interval), daemon=True)
+                self._mon_proc.start()
             atexit.register(self._shutdown)
             if self.class_names:
                 self._send(("labels", self.class_names))
@@ -371,17 +390,20 @@ try:
                 print(f"Saved {self.save_path}")
 
         def _shutdown(self):
-            """Tell the plot process to flush its PNG and exit (runs at interpreter exit).
+            """Flush the dashboard's PNG and stop both plot processes (runs at interpreter exit).
 
-            The child exits as soon as it processes "close", so join returns promptly in the
-            normal case; the generous timeout only matters if the process is still spawning
-            (importing matplotlib) when we ask it to close, so its final PNG isn't cut off.
+            The dashboard exits as soon as it processes "close", so join returns promptly; the
+            generous timeout only matters if it's still spawning (importing matplotlib) when we
+            ask it to close, so its final PNG isn't cut off. The monitor has no PNG and no queue,
+            so it's just terminated (it's a daemon and would die with us anyway).
             """
             if self._proc is not None and self._proc.is_alive():
                 self._send(("close",))
                 self._proc.join(timeout=10.0)
                 if self._proc.is_alive():
                     self._proc.terminate()
+            if self._mon_proc is not None and self._mon_proc.is_alive():
+                self._mon_proc.terminate()
 
 except ImportError:  # keras not importable -- plotting-only use is still fine
     LivePlotCallback = None
