@@ -1,1 +1,5 @@
 *.pyc
+
+# Machine-specific hardware detection cache -- regenerated per machine by hardware.ensure().
+# Committing it would make a fresh clone on different hardware read this machine's settings.
+hardware_config.json
