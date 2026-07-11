@@ -70,17 +70,24 @@ def load_identifier():
 
 
 def ai_guess(classifier, pil_img):
-    """Return (top_type, top_confidence, {type: prob for ALL classes}) or (None, None, None)."""
+    """Return (top_type, top_confidence, {type: prob for ALL classes}) or (None, None, None).
+
+    The guess is advisory, so any failure (undecodable/odd image, predict error) just returns
+    no guess rather than crashing the crawl -- one bad image must never end a long run.
+    """
     if classifier is None:
         return None, None, None
-    import numpy as np
-    from common import letterbox_resize
-    model, classes = classifier
-    arr = np.asarray(letterbox_resize(pil_img), dtype="float32")[None, ...]
-    probs = model.predict(arr, verbose=0)[0]
-    i = int(np.argmax(probs))
-    scores = {classes[j]: round(float(probs[j]), 4) for j in range(len(classes))}
-    return classes[i], float(probs[i]), scores
+    try:
+        import numpy as np
+        from common import letterbox_resize
+        model, classes = classifier
+        arr = np.asarray(letterbox_resize(pil_img), dtype="float32")[None, ...]
+        probs = model.predict(arr, verbose=0)[0]
+        i = int(np.argmax(probs))
+        scores = {classes[j]: round(float(probs[j]), 4) for j in range(len(classes))}
+        return classes[i], float(probs[i]), scores
+    except Exception:
+        return None, None, None
 
 
 # Only stage images at least this large -- matches the dataset's min size so we

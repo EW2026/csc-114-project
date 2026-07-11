@@ -18,7 +18,13 @@ import keras
 import numpy as np
 import torch
 from keras import layers
-from PIL import Image
+from PIL import Image, ImageFile
+
+# Web-scraped (and some dataset) images are often slightly truncated -- a few bytes missing
+# from an interrupted download. verify() passes them but a full decode later raises "image file
+# is truncated". Tolerate it: load the partial image (a small grey sliver at most) instead of
+# crashing a crawl or a training epoch. Applies everywhere letterbox_resize is used.
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 IMG_SIZE = 224
 BATCH_SIZE = 32
