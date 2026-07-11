@@ -39,6 +39,7 @@ from PIL import Image
 
 from db import CandidateImage, PENDING, get_session, init_db
 from sources import export_sources
+from quality import quality_flags
 
 # Web titles/URLs can contain characters the Windows console codec (cp1252) can't encode;
 # printing one would otherwise crash a long crawl. Make stdout/stderr tolerant so a stray
@@ -203,6 +204,23 @@ def _looks_relevant(r: dict) -> bool:
     return any(term in hay for term in RELEVANCE_TERMS)
 
 
+# Junk that PASSES the relevance filter (the title still names the jet) but isn't a usable
+# exterior photo: cockpit/instrument shots, maps, diagrams, unit seals/insignia, model kits,
+# wallpaper/poster art. Matched as a substring of the title/URL and rejected BEFORE download.
+# Keep this list easy to extend as new junk categories turn up in review.
+REJECT_TERMS = (
+    "cockpit", "instrument panel", "avionics", "map", "diagram", "schematic",
+    "blueprint", "cutaway", "seal", "emblem", "insignia", "decal", "logo",
+    "model kit", "scale model", "wallpaper", "poster",
+)
+
+
+def _has_reject_term(*texts: "str | None") -> bool:
+    """True if any junk term appears in the combined text (title / URL / source-page)."""
+    hay = " ".join(t for t in texts if t).lower()
+    return any(term in hay for term in REJECT_TERMS)
+
+
 # Hosts that overwhelmingly serve non-photographic or unusable training data: video-
 # thumbnail sites, flight-sim (DCS) game renders, watermarked stock, wallpaper farms,
 # and social/pin aggregators. Skipped BEFORE download so they never eat budget or clutter
@@ -318,6 +336,13 @@ def _stage_image_bytes(data: bytes, *, image_url: str, source_page_url: str | No
         print(f"  skip (too small {w}x{h}): {image_url}")
         return False
 
+    # Pre-filter the worst quality at COLLECTION time (not just review): near-black / backlit
+    # silhouettes teach a shape classifier nothing, so don't even stage them.
+    bad = next((f for f in quality_flags(img, w, h) if f.startswith(("very dark", "backlit"))), None)
+    if bad:
+        print(f"  skip (low quality: {bad.split(' - ')[0]}): {image_url}")
+        return False
+
     sha = hashlib.sha256(data).hexdigest()
     with get_session() as session:
         if _sha_exists(session, sha):
@@ -392,6 +417,9 @@ def download_candidates(query: str, budget: int, fetch: int = 40, relevance_filt
             continue
         if relevance_filter and not _looks_relevant(r):
             print(f"  skip (off-topic): {r.get('title') or image_url}")
+            continue
+        if _has_reject_term(r.get("title"), r.get("url"), r.get("source")):
+            print(f"  skip (non-photo/junk term): {r.get('title') or image_url}")
             continue
         if not _reported_size_ok(r):
             continue
@@ -586,6 +614,9 @@ def commons_collect_type(atype: str, budget: int, *, classifier, stall: "_StallT
         if not image_url or image_url in _tried_urls:
             continue
         _tried_urls.add(image_url)
+        if _has_reject_term(image_url, info.get("descriptionurl")):
+            print(f"  skip (junk term): {image_url}")
+            continue
         w0, h0 = int(info.get("width", 0) or 0), int(info.get("height", 0) or 0)
         if w0 and h0 and (w0 < MIN_WIDTH or h0 < MIN_HEIGHT):
             continue  # Commons reports true dimensions -- skip small files before downloading
