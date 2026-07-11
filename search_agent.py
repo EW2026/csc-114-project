@@ -212,6 +212,10 @@ REJECT_TERMS = (
     "cockpit", "instrument panel", "avionics", "map", "diagram", "schematic",
     "blueprint", "cutaway", "seal", "emblem", "insignia", "decal", "logo",
     "model kit", "scale model", "wallpaper", "poster",
+    # Landmark / ceremony flyover shots: the subject is the building, the jet is a speck.
+    # (Place names only -- "flyover"/"flypast" also tag good flyby photos, so not those.)
+    "white house", "washington monument", "capitol", "pentagon",
+    "lincoln memorial", "statue of liberty", "mount rushmore",
 )
 
 
