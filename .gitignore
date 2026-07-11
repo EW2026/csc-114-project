@@ -26,3 +26,5 @@ training_curves.png
 run_*.png
 # Candidate-review staging area
 staging/
+# Images pulled OUT of the dataset for quality reasons (recoverable, not shipped)
+rejected/

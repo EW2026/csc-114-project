@@ -22,6 +22,7 @@ from PIL import Image
 
 from db import (AIRCRAFT_TYPES, NOT_AIRCRAFT, HERE, CandidateImage,
                 APPROVED, PENDING, REJECTED, get_session, init_db)
+from quality import quality_flags
 
 # number key -> aircraft type (keys "1".."8")
 KEY_TO_TYPE = {str(i + 1): t for i, t in enumerate(AIRCRAFT_TYPES)}
@@ -88,6 +89,11 @@ def review_pending() -> None:
             key = next((k for k, t in KEY_TO_TYPE.items() if t == top_type), "?")
             fig.text(0.5, 0.892, f"(top guess: {top_type} -- press [{key}] to agree)",
                      ha="center", fontsize=8, color="#898781")
+        # Advisory quality warning -- these images tend to hurt the classifier; consider [r]eject.
+        qflags = quality_flags(img, w, h)
+        if qflags:
+            fig.text(0.5, 0.11, "! quality: " + "  |  ".join(qflags),
+                     ha="center", fontsize=10, color="#c0392b", fontweight="bold")
         fig.text(0.5, 0.075, f"source: {page_url or img_url}",
                  ha="center", fontsize=8, color="#52514e", wrap=True)
         prompt = fig.text(0.5, 0.025, "[a]pprove    [r]eject    [s]kip    [q]uit",
