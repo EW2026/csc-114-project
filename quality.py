@@ -37,7 +37,11 @@ def quality_flags(img: Image.Image, width: int | None = None, height: int | None
 
     if mean < 50:
         flags.append("very dark - airframe may be invisible")
-    elif dark > 0.60 and bright > 0.02:
+    elif dark > 0.45 and bright > 0.08:
+        # Bimodal: a near-black subject against a bright sky/sun -- a backlit SILHOUETTE, which
+        # the mean-brightness test misses (the bright sky keeps the mean high). Measured: real
+        # silhouettes sit ~0.56 near-black + ~0.21 near-white; good high-contrast shots (dark jet,
+        # bright sky, but the airframe still has tone) stay under ~0.30 near-black.
         flags.append("backlit / silhouette - little airframe detail")
     if std < 26:
         flags.append("low contrast / washed out")

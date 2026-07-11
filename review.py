@@ -73,7 +73,9 @@ def review_pending() -> None:
         # stages: main -> (approve_type | reject_type)
         result = {"action": None, "aircraft_type": None, "stage": "main"}
         fig = plt.figure(figsize=(11, 7.6))
-        ax = fig.add_axes([0, 0.14, 1, 0.80])
+        # Image sits BELOW the header band (top 0.86) so the title/query/AI-guess text is on the
+        # clean grey margin above it, not overlaid on the photo where busy colors hide it.
+        ax = fig.add_axes([0, 0.13, 1, 0.73])
         ax.imshow(img)
         ax.axis("off")
         fig.text(0.5, 0.965, f"[{n}/{len(items)}]  agent searched: {target_class}   ({w}x{h})",
