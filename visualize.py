@@ -112,6 +112,189 @@ def plot_kfold(accuracies, losses=None, save_path="kfold_results.png", show=True
 # --------------------------------------------------------------------------- #
 # Public: NxN confusion matrix (predicted vs actual class)
 # --------------------------------------------------------------------------- #
+def _by_class(rows, classes):
+    """Group PerClassStats rows -> {class: {field: [per-epoch values]}}."""
+    out = {c: {} for c in classes}
+    for r in rows:
+        c = r["aircraft_class"]
+        if c not in out:
+            continue
+        for k, v in r.items():
+            if k != "aircraft_class":
+                out[c].setdefault(k, []).append(v)
+    return out
+
+
+def _grid(classes, w=3.6, h=2.9):
+    cols = 4
+    nrows = (len(classes) + cols - 1) // cols
+    fig, axes = plt.subplots(nrows, cols, figsize=(w * cols, h * nrows), facecolor=SURFACE)
+    axes = np.atleast_1d(axes).ravel()
+    for ax in axes[len(classes):]:
+        ax.axis("off")
+    return fig, axes
+
+
+def _style(ax, title, ylab):
+    ax.set_title(title, color=INK, fontsize=11, fontweight="bold")
+    ax.set_xlabel("epoch", color=AXIS, fontsize=8)
+    ax.set_ylabel(ylab, color=AXIS, fontsize=8)
+    ax.set_facecolor(SURFACE)
+    ax.grid(True, color=GRID, lw=0.5, alpha=0.6)
+    ax.tick_params(colors=AXIS, labelsize=8)
+
+
+def _recall(d, split, sl):
+    corr, act = d.get(f"{split}_correct", []), d.get(f"{split}_actual", [])
+    if not corr:
+        return 0.0
+    c, a = float(np.sum(corr[sl])), float(np.sum(act[sl]))
+    return c / a if a else 0.0
+
+
+# Verdict palette
+_V = {"HEALTHY": "#2e7d32", "OVERFIT": "#ef6c00", "GAVE UP": "#c62828",
+      "CAN'T LEARN IT": "#8e24aa", "STILL LEARNING": "#1565c0",
+      "OVER-CLAIMING": "#6d4c41", "MIXED": "#616161", "NO DATA": "#9e9e9e"}
+
+
+def class_verdict(d):
+    """Diagnose one class from the tail of its run. Returns (label, evidence, color).
+
+    The logic mirrors how you'd read the panels by hand:
+      train recall low  + loss still falling      -> STILL LEARNING (underfit; give it more)
+      train recall low  + loss flat + under-claims-> GAVE UP (settled on a wrong answer)
+      train recall low  + loss flat               -> CAN'T LEARN IT (plateaued; not separable)
+      train high, val far below                   -> OVERFIT (needs data, not capacity)
+      claims far more images than exist           -> OVER-CLAIMING (absorbing other classes)
+
+    NOTE these are heuristics with tunable thresholds, not ground truth -- they're here to teach
+    you to read the curves, not to replace looking at them. |dw| is judged RELATIVE to its own
+    peak (it scales with the LR, so absolute values are meaningless).
+    """
+    ep = d.get("epoch", [])
+    if not ep:
+        return "NO DATA", "", _V["NO DATA"]
+    n = len(ep)
+    tail = max(1, n // 5)                      # last ~20% of epochs = the "settled" state
+    tr, va = _recall(d, "train", slice(-tail, None)), _recall(d, "val", slice(-tail, None))
+
+    pred = float(np.mean(d.get("val_predicted", [0])[-tail:]))
+    act = float(np.mean(d.get("val_actual", [1])[-tail:]))
+    bias = pred / act if act else 1.0          # <1 under-claims, >1 over-claims
+
+    tls = d.get("train_loss", [])
+    late = float(np.mean(tls[-tail:])) if tls else 0.0
+    early = float(np.mean(tls[-2 * tail:-tail])) if len(tls) >= 2 * tail else late
+    loss_falling = early > 0 and late < 0.97 * early
+
+    dws = d.get("weight_delta", [])
+    dw_late = float(np.mean(dws[-tail:])) if dws else 0.0
+    dw_peak = float(np.max(dws)) if dws else 0.0
+    dw_quiet = dw_peak > 0 and dw_late < 0.35 * dw_peak
+
+    if tr < 0.60 and loss_falling:
+        label = "STILL LEARNING"
+    elif tr < 0.60 and bias < 0.85:
+        label = "GAVE UP"
+    elif tr < 0.60:
+        label = "CAN'T LEARN IT"
+    elif tr >= 0.70 and (tr - va) >= 0.25:
+        label = "OVERFIT"
+    elif bias > 1.25:
+        label = "OVER-CLAIMING"
+    elif tr >= 0.80 and va >= 0.65:
+        label = "HEALTHY"
+    else:
+        label = "MIXED"
+
+    evidence = (f"tr {tr:.2f} / val {va:.2f} | claims x{bias:.2f}\n"
+                f"loss {'falling' if loss_falling else 'FLAT'} | "
+                f"dw {'quiet' if dw_quiet else 'active'}")
+    return label, evidence, _V[label]
+
+
+def _annotate(ax, d):
+    label, evidence, color = class_verdict(d)
+    ax.text(0.02, 0.97, f"{label}\n{evidence}", transform=ax.transAxes, fontsize=6.5,
+            va="top", ha="left", color="white", fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor=color, edgecolor="none", alpha=0.92))
+
+
+def plot_class_pred_vs_actual(rows, classes, save_path="class_pred_vs_actual.png", show=False):
+    """One panel per class (validation set): how many images ACTUALLY are that class (flat
+    reference), how many the model PREDICTED as it, and how many it got RIGHT.
+
+    Read it three ways:
+      predicted vs actual  -> bias      (line under the flat = the model under-claims this class)
+      correct   vs actual  -> recall
+      correct   vs predicted -> precision
+    A class whose predicted line sits far below its actual line is being surrendered to whichever
+    class is absorbing it.
+    """
+    data = _by_class(rows, classes)
+    fig, axes = _grid(classes)
+    for ax, c in zip(axes, classes):
+        d = data[c]
+        ep = d.get("epoch", [])
+        ax.plot(ep, d.get("val_actual", []), color=MUTED, ls="--", lw=1.4, label="actual")
+        ax.plot(ep, d.get("val_predicted", []), color=TRAIN, lw=1.5, label="predicted")
+        ax.plot(ep, d.get("val_correct", []), color=VAL, lw=1.5, label="correct")
+        _style(ax, c, "val images")
+        ax.legend(fontsize=6, loc="lower right", framealpha=0.6)
+        _annotate(ax, d)
+    fig.suptitle("Per-class prediction vs actual (validation)", color=INK, fontweight="bold")
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=130, facecolor=SURFACE, bbox_inches="tight")
+        print(f"Saved {save_path}")
+    plt.show() if show else plt.close(fig)
+
+
+def plot_class_learning(rows, classes, save_path="class_learning.png", show=False):
+    """One panel per class: TRAIN recall vs VAL recall (left axis), and that class's own TRAIN
+    LOSS (right axis) -- the direct signal for whether the optimizer is still reducing error here.
+
+    The questions it answers:
+      train recall low too   -> the model cannot even LEARN this class (separability/capacity);
+                                more data will not help.
+      train high / val low   -> it learns but cannot GENERALIZE it (a data problem -> more data).
+      train loss FLAT + low recall -> the optimizer has stopped fixing it: it has GIVEN UP and
+                                settled on a wrong answer (usually while under-claiming the class).
+      train loss still falling + low recall -> it is still FIGHTING; it just needs more.
+
+    Each panel is auto-labelled with a verdict (see class_verdict).
+    """
+    data = _by_class(rows, classes)
+    fig, axes = _grid(classes)
+    for ax, c in zip(axes, classes):
+        d = data[c]
+        ep = d.get("epoch", [])
+        def recall(corr, act):
+            return [(cc / aa if aa else 0.0) for cc, aa in zip(d.get(corr, []), d.get(act, []))]
+        ax.plot(ep, recall("train_correct", "train_actual"), color=TRAIN, lw=1.5, label="train recall")
+        ax.plot(ep, recall("val_correct", "val_actual"), color=VAL, lw=1.5, label="val recall")
+        ax.set_ylim(0, 1)
+        _style(ax, c, "recall")
+        # Right axis: this class's TRAIN loss -- the direct "has the optimizer stopped reducing
+        # error here?" signal. Plateaus high while others fall == abandoned.
+        ax2 = ax.twinx()
+        ax2.plot(ep, d.get("train_loss", []), color=MUTED, lw=1.1, alpha=0.9, label="train loss")
+        ax2.set_ylabel("train loss", color=AXIS, fontsize=7)
+        ax2.tick_params(colors=AXIS, labelsize=7)
+        h1, l1 = ax.get_legend_handles_labels()
+        h2, l2 = ax2.get_legend_handles_labels()
+        ax.legend(h1 + h2, l1 + l2, fontsize=6, loc="lower right", framealpha=0.6)
+        _annotate(ax, d)
+    fig.suptitle("Per-class: can it LEARN it (train) vs GENERALIZE it (val), and is it still tuning it",
+                 color=INK, fontweight="bold")
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=130, facecolor=SURFACE, bbox_inches="tight")
+        print(f"Saved {save_path}")
+    plt.show() if show else plt.close(fig)
+
+
 def plot_confusion_matrix(cm, labels, save_path="identifier_confusion.png", show=True,
                           title="Identifier confusion (validation set)"):
     """

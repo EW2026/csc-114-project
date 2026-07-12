@@ -53,8 +53,9 @@ from torchvision import datasets
 
 # Shared preprocessing / augmentation / balancing / logging.
 from common import IMG_SIZE, SEED, augmentation_layers, transform, class_weights
-from db import save_training_run
-from visualize import LivePlotCallback, plot_kfold
+from db import save_training_run, reset_kfold, save_kfold_fold, save_kfold_class_stats
+from visualize import (LivePlotCallback, plot_kfold, plot_class_pred_vs_actual,
+                       plot_class_learning)
 
 HERE = Path(__file__).parent
 DATA_DIR = HERE / "data"
@@ -214,9 +215,12 @@ def get_model(num_classes: int, backbone: str = DEFAULT_BACKBONE, augment: bool 
     base.trainable = False
     x = base(x, training=False)
 
-    x = layers.Dropout(0.4)(x)  # stronger regularization: small dataset overfits easily
+    # 0.4/0.5 assumed "small dataset overfits easily". It doesn't: best TRAIN accuracy is ~66%
+    # on 1124 images (a 6M-param net should be able to memorize those) with only a ~5pt train/val
+    # gap -- that is underfitting, so the heavy dropout was throttling capacity we actually need.
+    x = layers.Dropout(0.2)(x)
     x = layers.Dense(128, activation="relu")(x)
-    x = layers.Dropout(0.5)(x)
+    x = layers.Dropout(0.3)(x)
     outputs = layers.Dense(num_classes, activation="softmax")(x)  # one probability per aircraft
 
     model = keras.Model(inputs, outputs)
@@ -229,13 +233,14 @@ def get_model(num_classes: int, backbone: str = DEFAULT_BACKBONE, augment: bool 
 
 
 # Fine-tuning: after the head has learned on frozen features, unfreeze the top of the
-# backbone and keep training at a much lower LR so the features specialize to aircraft.
-# Raised 30 -> 60: the live backbone-change panel showed the top-30 barely moved and the
-# train/val gap stayed small (underfitting, not overfitting), so more of the backbone can be
-# let loose to specialize on aircraft without much overfit risk. (LR is still the throttle on
-# how fast they move -- if 60 layers still barely budge, the next lever is a higher FINETUNE_LR.)
-BACKBONE_UNFREEZE = 60   # how many of the backbone's top layers become trainable
-FINETUNE_LR = 1e-5       # low LR so pretrained weights nudge, not lurch
+# backbone and keep training at a lower LR so the features specialize to aircraft.
+# 30 -> 60 -> 120 layers, and LR 1e-5 -> 1e-4. The underfitting suspected above is now measured:
+# best TRAIN accuracy is only ~66% on 1124 images, i.e. the model cannot fit even what it is
+# shown, with a mere ~5pt train/val gap. And at 1e-5 the backbone moved ~1e-5/step -- a ratio of
+# ~1e-4 against its weight scale, roughly 10x below the healthy ~1e-3 -- so the features were
+# effectively frozen even where they were nominally "unfrozen". More depth + 10x LR is the fix.
+BACKBONE_UNFREEZE = 120  # how many of the backbone's top layers become trainable
+FINETUNE_LR = 1e-4       # 10x: at 1e-5 the "unfrozen" layers barely budged
 
 
 def _find_backbone(model):
@@ -266,6 +271,73 @@ def enable_finetuning(model, unfreeze: int = BACKBONE_UNFREEZE, lr: float = FINE
         metrics=["accuracy"],
     )
     return sum(int(np.prod(w.shape)) for w in model.trainable_weights)
+
+
+class PerClassStats(keras.callbacks.Callback):
+    """Per-epoch, per-class prediction-vs-actual on BOTH splits, plus per-class learning pressure.
+
+    After each epoch it runs the model over train and val in INFERENCE mode (no dropout, no
+    augmentation -- so train numbers are a true fit measure, not the noisy running average Keras
+    prints) and records, for every class: how many images ACTUALLY are that class, how many the
+    model PREDICTED as it, and how many it got RIGHT.
+
+    It also records the L2 change in that class's own output-layer row (its 128 weights + 1 bias).
+    The output layer has exactly one row per class, so that movement is cleanly attributable:
+    "how hard is the model still tuning its detector for this class?" A class whose recall is low
+    while its delta has decayed to ~0 has been given up on (settled into a wrong answer); one whose
+    delta stays high is still being fought over (a separability problem).
+
+    Pure reporting -- no gradients, no RNG draws -- so it cannot perturb training. Costs one extra
+    forward pass over each split per epoch.
+    """
+
+    def __init__(self, train_loader, val_loader, classes):
+        super().__init__()
+        self.train_loader, self.val_loader, self.classes = train_loader, val_loader, classes
+        self.rows: list[dict] = []
+        self._prev = None  # previous epoch's output-layer [kernel; bias], column per class
+
+    def _counts(self, loader):
+        """One inference pass -> per-class actual/predicted/correct counts AND mean cross-entropy.
+        The loss comes free from the same softmax outputs we already need for the argmax."""
+        n = len(self.classes)
+        actual, pred, corr = (np.zeros(n, dtype=int) for _ in range(3))
+        loss_sum = np.zeros(n, dtype=float)
+        for batch in loader:
+            x, y = batch[0], batch[1]  # train loader yields (x, y, sample_weight); val (x, y)
+            p = np.asarray(self.model.predict_on_batch(x), dtype=np.float64)  # softmax probs
+            yh = np.argmax(p, axis=1)
+            yt = keras.ops.convert_to_numpy(y).astype(int).ravel()
+            ce = -np.log(np.clip(p[np.arange(len(yt)), yt], 1e-12, 1.0))  # CE of the TRUE class
+            for c in range(n):
+                m = (yt == c)
+                actual[c] += int(m.sum())
+                pred[c] += int((yh == c).sum())
+                corr[c] += int((m & (yh == c)).sum())
+                loss_sum[c] += float(ce[m].sum())
+        mean_loss = np.divide(loss_sum, actual, out=np.zeros(n), where=actual > 0)
+        return actual, pred, corr, mean_loss
+
+    def on_epoch_end(self, epoch, logs=None):
+        va, vp, vc, vl = self._counts(self.val_loader)
+        ta, tp, tc, tl = self._counts(self.train_loader)
+
+        out = [l for l in self.model.layers if isinstance(l, layers.Dense)][-1]  # softmax layer
+        kernel = keras.ops.convert_to_numpy(out.kernel)          # (128, n_classes)
+        bias = keras.ops.convert_to_numpy(out.bias)              # (n_classes,)
+        cur = np.vstack([kernel, bias[None, :]])                 # column c == class c's row
+        deltas = (np.linalg.norm(cur - self._prev, axis=0) if self._prev is not None
+                  else np.zeros(len(self.classes)))
+        self._prev = cur
+
+        for c, name in enumerate(self.classes):
+            self.rows.append(dict(
+                epoch=epoch + 1, aircraft_class=name,
+                val_actual=int(va[c]), val_predicted=int(vp[c]), val_correct=int(vc[c]),
+                train_actual=int(ta[c]), train_predicted=int(tp[c]), train_correct=int(tc[c]),
+                train_loss=float(tl[c]), val_loss=float(vl[c]),
+                weight_delta=float(deltas[c]),
+            ))
 
 
 def _write_history_csv(hist: dict, path: Path) -> None:
@@ -344,6 +416,9 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
     train_base = datasets.ImageFolder(DATA_DIR / "train", transform=transform, target_transform=int_target)
     val_base = datasets.ImageFolder(DATA_DIR / "val", transform=transform, target_transform=int_target)
     classes = train_base.classes
+    # (filename, class) per pooled index, in ConcatDataset order (train samples then val) so it
+    # lines up with the fold indices below -- used to record each fold's train/val membership.
+    pooled_names = [(os.path.basename(p), classes[c]) for p, c in (train_base.samples + val_base.samples)]
     targets = np.array([int(t) for t in (train_base.targets + val_base.targets)])
 
     # Cache the pooled dataset to RAM ONCE and reuse it across every fold (previously each fold
@@ -362,6 +437,7 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
     ft_epochs = 2 if quick else 100  # match the shipped model's cap so CV reflects the real run
     skf = StratifiedKFold(n_splits=folds, shuffle=True, random_state=SEED)
     accuracies, losses, epochs_each, reports = [], [], [], []
+    reset_kfold()  # wipe any previous CV record; this run is re-persisted fold-by-fold below
     # Live per-fold curves so you can watch CV progress. save_path=None so cross-validation
     # doesn't clobber the shipped model's multiclass_curves.png.
     live = (LivePlotCallback(save_path=None, affinity=HW["plot_affinity"], class_names=classes)
@@ -377,9 +453,10 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
         # Phase 1: train the head on frozen features.
         if live:
             live.new_fold(fold, folds)
+        perclass = PerClassStats(train_loader, val_loader, classes)  # this fold's per-class history
         es1 = keras.callbacks.EarlyStopping(monitor="val_loss", patience=4, restore_best_weights=True)
         h1 = model.fit(train_loader, validation_data=val_loader, epochs=head_epochs,
-                       callbacks=[es1] + ([live] if live else []), verbose=1)
+                       callbacks=[es1, perclass] + ([live] if live else []), verbose=1)
         # Phase 2: fine-tune the top backbone layers -- exactly what the real model does,
         # so this CV estimate reflects the shipped model, not a head-only proxy.
         enable_finetuning(model)
@@ -389,7 +466,7 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
         es2 = keras.callbacks.EarlyStopping(monitor="val_loss", patience=4, restore_best_weights=True)
         h2 = model.fit(train_loader, validation_data=val_loader,
                        initial_epoch=start, epochs=start + ft_epochs,
-                       callbacks=[es2] + ([live] if live else []), verbose=1)
+                       callbacks=[es2, perclass] + ([live] if live else []), verbose=1)
         post = _param_snapshot(model)  # head after fine-tune (best epoch restored)
 
         head_e, ft_e = len(h1.history["loss"]), len(h2.history["loss"])
@@ -397,6 +474,31 @@ def cross_validate(folds: int | None = None, quick: bool = False, backbone: str 
         seen = len(tr_i) * epochs_run  # augmented views the model actually trained on
         rep = _weight_bias_report(pre, post)
         loss, acc = model.evaluate(val_loader, verbose=0)
+
+        # Persist this fold to the DB: run-level summary + per-image train/val membership.
+        hist_vl = list(h1.history.get("val_loss", [])) + list(h2.history.get("val_loss", []))
+        hist_va = (list(h1.history.get("val_accuracy", h1.history.get("val_binary_accuracy", [])))
+                   + list(h2.history.get("val_accuracy", h2.history.get("val_binary_accuracy", []))))
+        tr_acc_hist = h2.history.get("accuracy", h2.history.get("binary_accuracy", []))
+        save_kfold_fold({
+            "fold": fold, "folds_total": folds,
+            "epochs_completed": epochs_run, "head_epochs": head_e, "finetune_epochs": ft_e,
+            "stopped_early": (head_e < head_epochs) or (ft_e < ft_epochs),
+            "batch_size": BATCH_SIZE, "img_size": IMG_SIZE,
+            "n_train": len(tr_i), "n_val": len(va_i),
+            "val_loss": float(loss), "val_accuracy": float(acc),
+            "best_val_loss": min(hist_vl) if hist_vl else None,
+            "best_val_accuracy": max(hist_va) if hist_va else None,
+            "final_train_loss": (h2.history.get("loss") or [None])[-1],
+            "final_train_accuracy": tr_acc_hist[-1] if tr_acc_hist else None,
+            "train_files": [pooled_names[int(i)] for i in tr_i],
+            "val_files": [pooled_names[int(i)] for i in va_i],
+        })
+        save_kfold_class_stats(fold, perclass.rows)
+        plot_class_pred_vs_actual(perclass.rows, classes, show=False,
+                                  save_path=str(HERE / f"class_pred_vs_actual_fold{fold}.png"))
+        plot_class_learning(perclass.rows, classes, show=False,
+                            save_path=str(HERE / f"class_learning_fold{fold}.png"))
 
         print(f"  Fold {fold}/{folds}: val_acc={acc:.3f}  val_loss={loss:.3f}  "
               f"(train {len(tr_i)} unique / val {len(va_i)})")
@@ -466,8 +568,13 @@ def main(argv=None):
     head_epochs = 2 if args.quick else 40
     ft_epochs = 2 if args.quick else 100  # raised from 40: let EarlyStopping stop it, not the cap
 
+    # Per-class prediction-vs-actual on both splits, spanning both phases (one instance, so the
+    # epoch numbering is continuous). Pure reporting; costs one forward pass per split per epoch.
+    perclass = PerClassStats(train_loader, val_loader, classes)
+
     def phase_callbacks():
-        cb = [keras.callbacks.EarlyStopping(monitor="val_loss", patience=4, restore_best_weights=True)]
+        cb = [keras.callbacks.EarlyStopping(monitor="val_loss", patience=4, restore_best_weights=True),
+              perclass]
         if live:
             cb.insert(0, live)
         return cb
@@ -492,7 +599,12 @@ def main(argv=None):
     epoch_rows = [(i + 1, {k: combined[k][i] for k in combined if i < len(combined[k])})
                   for i in range(len(combined["loss"]))]
     save_training_run(epoch_rows, batch_size=BATCH_SIZE, img_size=IMG_SIZE,
-                      stopped_early=len(epoch_rows) < head_epochs + ft_epochs)
+                      stopped_early=len(epoch_rows) < head_epochs + ft_epochs,
+                      class_stats=perclass.rows)
+    plot_class_pred_vs_actual(perclass.rows, classes,
+                              save_path=str(HERE / "class_pred_vs_actual.png"), show=False)
+    plot_class_learning(perclass.rows, classes,
+                        save_path=str(HERE / "class_learning.png"), show=False)
 
     model.save(MODEL_PATH)
     print(f"\nSaved model to {MODEL_PATH.name} and classes to {CLASSES_PATH.name}  "

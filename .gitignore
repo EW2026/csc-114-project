@@ -18,12 +18,16 @@ aircraft_classes.json
 *.db
 # Training logs
 *_log.csv
+*.log
 # Output plots produced by train.py / evaluate.py / visualize.py
 identifier_confusion.png
 kfold_results.png
 multiclass_curves.png
 training_curves.png
 run_*.png
+# Per-class diagnostic charts (one panel per class; *_fold<N> from --kfold)
+class_pred_vs_actual*.png
+class_learning*.png
 # Candidate-review staging area
 staging/
 # Images pulled OUT of the dataset for quality reasons (recoverable, not shipped)
