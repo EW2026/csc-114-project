@@ -32,6 +32,7 @@ from PIL import Image
 
 from db import (HERE, CandidateImage, PENDING, get_session, init_db)
 from common import letterbox_resize  # reuse the exact training preprocessing
+from machine_learning import IMG_SIZE  # pinned to what f14_classifier.keras was trained at
 
 MODEL_PATH = Path(__file__).parent / "f14_classifier.keras"  # binary model lives here
 THRESHOLD = 0.5  # score >= this => model leans "F-14"
@@ -44,7 +45,7 @@ def load_classifier():
 def score_image(model, abs_path) -> float:
     """Return P(image is an F-14). Model outputs sigmoid where 0=F14, 1=Other."""
     img = Image.open(abs_path).convert("RGB")
-    arr = np.asarray(letterbox_resize(img), dtype="float32")[None, ...]  # (1,224,224,3), 0-255
+    arr = np.asarray(letterbox_resize(img, IMG_SIZE), dtype="float32")[None, ...]  # (1,S,S,3), 0-255
     p_other = float(model.predict(arr, verbose=0)[0][0])
     return 1.0 - p_other
 

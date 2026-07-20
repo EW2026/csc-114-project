@@ -27,12 +27,19 @@ from torch.utils.data import DataLoader, Subset, ConcatDataset
 from torchvision import datasets
 from sklearn.model_selection import StratifiedKFold
 
-from common import (IMG_SIZE, BATCH_SIZE, SEED, transform, augmentation_layers,
+from common import (BATCH_SIZE, SEED, make_transform, augmentation_layers,
                     balanced_indices, DBLogger)
 from visualize import LivePlotCallback
 
 HERE = Path(__file__).parent
 DATA_DIR = HERE / "data"
+
+# Pinned, NOT inherited from common.IMG_SIZE. f14_classifier.keras is a saved model whose input
+# shape is fixed at the resolution it was trained on; if this followed the main project's
+# IMG_SIZE, bumping that would feed the existing checkpoint the wrong shape at inference.
+# Retraining this model at a new size means changing this constant and rebuilding the .keras.
+IMG_SIZE = 224
+transform = make_transform(IMG_SIZE)
 
 
 def target_transform(label: int) -> np.float32:

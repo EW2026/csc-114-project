@@ -26,7 +26,29 @@ from PIL import Image, ImageFile
 # crashing a crawl or a training epoch. Applies everywhere letterbox_resize is used.
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-IMG_SIZE = 224
+# Telling an F-15 from an F-16 is fine-grained recognition: it comes down to one tail vs two,
+# intake shape, wing sweep. Those cues are only a handful of pixels wide, and 224 was throwing
+# most of them away -- the median source image has an 800px short side, and >80% of the set is
+# already >=320 natively, so raising this recovers real detail rather than upscaling blur.
+# Measured: 224 -> 288 moved 4-fold CV from 0.691 to 0.758, and TRAIN accuracy rose alongside
+# val (0.902 -> 0.938 peak), which is the signature of more information, not more regularization.
+#
+# RESOLUTION x CROP LADDER (2-fold CV, convnext_tiny, jet-crop on, leak-free grouped split). Once
+# the crop is on (see JET_CROP below), the optimal resolution turned out to be BACKBONE- AND
+# OPTIMIZER-specific, not one global number:
+#   adam:  320 -> 0.825    384 -> 0.849 (KNEE)    416 -> 0.813
+#          adam plateaus at 384, and its F18 recall is FROZEN at 0.709 at EVERY resolution -- adam
+#          cannot turn extra pixels into F18 accuracy.
+#   muon:  384 -> 0.837    416 -> 0.840    512 -> 0.854 (PEAK)
+#          muon's F18 RIDES resolution (0.767 -> 0.806 -> 0.854), so it keeps climbing to 512 where
+#          adam has already stalled -- the extra pixels expose the twin-canted-tail cue muon can use.
+#   efficientnetv2b0 peaks LOWER (best at 320; it is a small model and gains little from 384+).
+# So convnext_tiny trains at 512 and efficientnet at 320 -- different backbones want different
+# resolution, which is why train.py sets IMG_SIZE per-backbone (setdefault block) rather than here.
+#
+# Overridable via env so a control run needs no code edit:  $env:JET_IMG_SIZE=224
+# Must stay a multiple of 32 (EfficientNet's total downsampling factor).
+IMG_SIZE = int(os.environ.get("JET_IMG_SIZE", "320"))
 BATCH_SIZE = 32
 SEED = 42
 
@@ -54,6 +76,116 @@ def transform(img: Image.Image) -> torch.Tensor:
     return to_tensor(letterbox_resize(img))
 
 
+def make_transform(size: int = IMG_SIZE):
+    """Same as transform(), but pinned to `size`.
+
+    A model's input resolution is baked into its saved weights, so a project with its own
+    checkpoint (f14_binary) cannot inherit whatever IMG_SIZE the main model happens to use
+    this week -- it must pin the size it was trained at.
+    """
+    def _transform(img: Image.Image) -> torch.Tensor:
+        return to_tensor(letterbox_resize(img, size))
+    return _transform
+
+
+# --------------------------------------------------------------------------- #
+# Crop-to-jet loader.   $env:JET_CROP=1  turns it on; unset = the old behaviour, byte for byte.
+# --------------------------------------------------------------------------- #
+# WHAT THIS FIXES (measured, and narrower than it first looked):
+#
+#   SHORTCUT    Error rate rises with frame clutter: 12.9% on the emptiest fifth of images, 21.7%
+#               on the busiest fifth (t=+3.45 on subject fraction). The worst case is the carrier
+#               deck -- the F-14 is a retired carrier fighter so its photos are mostly deck shots,
+#               the model learned "flight deck => F-14", and it then calls deck-borne F-18s F-14
+#               with p_true ~= 0.00. Cropping to the jet deletes the deck.
+#
+#   SCALE       Jets currently span an 8x range of input area. After the crop, 3x. On 1462 images,
+#               not having to learn scale invariance is worth real capacity.
+#
+# WHAT IT DOES NOT FIX, despite appearances: the black letterbox padding (mean 39% of the input).
+# An early version of this code "recovered" 31 points of that by capping the crop square at
+# min(W, H) -- which amputated the aircraft, cutting nose, tail and wingtips off 62% of the set.
+# With the jet kept intact the padding returns (40.6% -> 36.3%), because a WIDE OBJECT IN A SQUARE
+# FRAME MUST PAD. That black is the geometric price of preserving the wingspan-to-length ratio that
+# separates an F-16 from an F-18, not waste. Removing it needs a rectangular input, not a crop.
+#
+# The gain is concentrated, not broad: 45% of the set is already a tight shot of a jet and the crop
+# is a NO-OP on it. The images that move are the ~340 where the jet is small in a busy frame -- and
+# those are exactly the ones the model is getting wrong.
+#
+# MEASURED: crop is the single largest lever found for convnext -- it is what makes the resolution
+# ladder above pay off (crop@384 = 0.849 was the adam peak), and it is now convnext's PRODUCTION
+# default (train.py forces JET_CROP=1 for it). On EFFICIENTNET, though, the A/B at 320 came back a
+# WASH: +0.006 CV (within noise) while it LOWERED F18 recall 0.693 -> 0.663. Since efficientnet's
+# role in the ensemble is aggressive F18 recall, crop is NOT used for it. Backbone-specific, not
+# universal: the same crop is convnext's biggest win and efficientnet's slight loss.
+JET_CROP = os.environ.get("JET_CROP", "") not in ("", "0", "false", "False")
+_BOX_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jet_boxes.csv")
+_boxes: dict[str, tuple[float, float, float, float]] | None = None
+
+
+def _load_boxes() -> dict[str, tuple[float, float, float, float]]:
+    """filename -> (x0, y0, x1, y1), loaded once. Rows with no detection are simply absent."""
+    global _boxes
+    if _boxes is None:
+        import csv as _csv
+        _boxes = {}
+        try:
+            with open(_BOX_CSV, newline="") as f:
+                for r in _csv.DictReader(f):
+                    if r["x0"]:
+                        _boxes[r["filename"]] = (float(r["x0"]), float(r["y0"]),
+                                                 float(r["x1"]), float(r["y1"]))
+        except FileNotFoundError:
+            print(f"JET_CROP is on but {_BOX_CSV} is missing -- run detect_jets.py. "
+                  f"Falling back to letterbox for every image.")
+    return _boxes
+
+
+def jet_square(img: Image.Image, box, margin: float = 0.12) -> Image.Image:
+    """The square region around `box`. Always contains the WHOLE jet.
+
+    The square's side is the jet's LONG axis, and it is deliberately NOT capped to the image. An
+    earlier version capped it at min(W, H) so the crop could never need padding -- which quietly
+    amputated the aircraft: most photos are wide, a side-on jet is wider still, and the cap cut a
+    small square out of the MIDDLE of the airframe. Measured, that lost >20% of the jet's length on
+    62% of the set and >40% on 19%, throwing away the nose, tail and both wingtips -- i.e. exactly
+    the features that name the aircraft.
+
+    A long thin object cannot fit a square frame without either padding or amputation. We pad. PIL
+    fills out-of-bounds crops with black, the same fill letterbox_resize uses, so a panoramic photo
+    ends up no worse off than it is today while every normal photo loses its background instead of
+    its wings.
+    """
+    W, H = img.size
+    x0, y0, x1, y1 = box
+    side = max(x1 - x0, y1 - y0) * (1 + margin)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    # Slide the square back inside the frame where there IS room; where there isn't, stay centred
+    # on the jet and let the crop run off the edge.
+    if side <= W:
+        cx = min(max(cx, side / 2), W - side / 2)
+    if side <= H:
+        cy = min(max(cy, side / 2), H - side / 2)
+    return img.crop((round(cx - side / 2), round(cy - side / 2),
+                     round(cx + side / 2), round(cy + side / 2)))
+
+
+def jet_loader(path: str) -> Image.Image:
+    """ImageFolder `loader`: it receives the PATH, which is how we get to look the box up at all.
+    The transform downstream only ever sees a PIL image and could not do this.
+
+    3.3% of the set has no detected airplane. Those pass through untouched and letterbox_resize
+    handles them exactly as before -- a mixed pipeline, deliberately, because dropping 48 images
+    to keep the pipeline uniform is a worse trade than padding 48 images.
+    """
+    img = Image.open(path).convert("RGB")
+    if not JET_CROP:
+        return img
+    box = _load_boxes().get(os.path.basename(path))
+    return jet_square(img, box) if box else img
+
+
 # --------------------------------------------------------------------------- #
 # Data augmentation -- active in training, automatic no-op at inference/validation.
 # Only transforms that keep an aircraft a valid aircraft (no vertical flip).
@@ -68,6 +200,29 @@ def augmentation_layers():
         layers.RandomTranslation(0.12, 0.12),
         layers.RandomContrast(0.25),
         layers.RandomBrightness(0.25, value_range=(0, 255)),
+
+        # COLOUR-SHORTCUT augmentation. Everything above this line is geometry or luminance: the
+        # brightness/contrast layers scale an image up and down but never change a HUE, so nothing
+        # in the old pipeline stopped the model learning "tan = A-10 over desert", "red = demo
+        # F-16", "grey stealth = F-22". Capacity is saturated (train 0.974 / val 0.777, a 20pt
+        # generalisation gap), which is exactly the regime where a shortcut is cheaper for the
+        # optimiser than the airframe.
+        #
+        # RandomGrayscale is the load-bearing one: with ~30% of views colourless, ANY colour rule
+        # fails often enough that gradient descent abandons it and falls back on shape. It keeps 3
+        # channels, so the ImageNet-pretrained backbone still sees the tensor shape it expects --
+        # unlike converting the whole dataset to grey, which would shift every image off the RGB
+        # manifold the backbone was pretrained on.
+        #
+        # It also makes the black-and-white F-14 photos in deferred_grayscale/ safe to add: F-14 is
+        # the only class that attracts archival monochrome shots, so without this "desaturated =>
+        # F-14" would be learnable. With it, "no colour" is evidence for nothing.
+        #
+        # RandomSaturation is deliberately ABSENT: it is broken in keras 3.15 -- it emits negative
+        # pixel values at every factor tested, including the near-neutral (0.4, 0.6). RandomHue is
+        # kept small; a large hue rotation turns jets pink and pushes them off that same manifold.
+        layers.RandomGrayscale(0.3),
+        layers.RandomHue(0.05, value_range=(0, 255)),
     ]
 
 

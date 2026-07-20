@@ -38,6 +38,7 @@ from ddgs import DDGS
 from PIL import Image
 
 from db import CandidateImage, PENDING, get_session, init_db
+from perceptual import build_index, dhash, find_near
 from sources import export_sources
 from quality import quality_flags
 
@@ -80,9 +81,14 @@ def ai_guess(classifier, pil_img):
         return None, None, None
     try:
         import numpy as np
-        from common import letterbox_resize
+        from common import letterbox_resize, IMG_SIZE
         model, classes = classifier
-        arr = np.asarray(letterbox_resize(pil_img), dtype="float32")[None, ...]
+        # Size comes from the MODEL, not from common.IMG_SIZE. A saved .keras has its input
+        # resolution baked in, so a checkpoint trained at 224 must still be fed 224 even after
+        # IMG_SIZE moves on -- and because the except below swallows everything, a shape mismatch
+        # here would not crash, it would silently return "no guess" for every image in the crawl.
+        size = model.input_shape[1] or IMG_SIZE
+        arr = np.asarray(letterbox_resize(pil_img, size), dtype="float32")[None, ...]
         probs = model.predict(arr, verbose=0)[0]
         i = int(np.argmax(probs))
         scores = {classes[j]: round(float(probs[j]), 4) for j in range(len(classes))}
@@ -313,6 +319,43 @@ QUERIES_BY_TYPE = {
 }
 
 
+# --------------------------------------------------------------------------- #
+# Perceptual duplicate gate -- the thing a human cannot do by memory.
+# --------------------------------------------------------------------------- #
+# Indexed over data/ AND staging/, so an incoming photo is compared against everything already
+# collected: promoted into the dataset, or merely staged and awaiting review. Built once per run
+# (a few seconds for ~1500 images, then cached to dhash_cache.csv and reused).
+_dup_index: dict[str, int] | None = None
+
+
+def _dup_idx() -> dict[str, int]:
+    global _dup_index
+    if _dup_index is None:
+        _dup_index = build_index([HERE / "data", STAGING], cache_path=HERE / "dhash_cache.csv",
+                                 verbose=False)
+        print(f"Duplicate gate: {len(_dup_index)} images already collected (data/ + staging/) "
+              f"indexed by perceptual hash.")
+    return _dup_index
+
+
+def _near_duplicate(img):
+    """(path, distance) of an already-collected image that IS this photograph, else None."""
+    h = dhash(img)
+    hits = find_near(h, _dup_idx())
+    return hits[0] if hits else None
+
+
+def _remember(path, img) -> None:
+    """Index a just-staged image so a second copy later in the SAME run is caught too.
+
+    Without this the gate only knows about images from before the run started, and an agent that
+    finds the same photo twice across two queries would stage it twice.
+    """
+    h = dhash(img)
+    if h is not None:
+        _dup_idx()[str(Path(path).resolve())] = h
+
+
 def _already_have(session, image_url: str) -> bool:
     return session.query(CandidateImage.id).filter_by(image_url=image_url).first() is not None
 
@@ -353,6 +396,18 @@ def _stage_image_bytes(data: bytes, *, image_url: str, source_page_url: str | No
             print(f"  skip (duplicate bytes): {image_url}")
             return False
 
+    # PERCEPTUAL duplicate gate. The sha256 check above only catches a byte-for-byte re-download;
+    # the same photograph from another host, re-encoded, or resized sails straight past it. That is
+    # not hypothetical -- an audit found 27 clusters of re-scraped duplicates already promoted into
+    # data/, several sitting as .jpg in train and .webp in val, i.e. the same photo on both sides of
+    # the split. Nobody can hold 1400 images in their head to catch that by eye, so it is mechanical.
+    # Checked BEFORE the file is written, so a duplicate never reaches staging -> review -> promote.
+    near = _near_duplicate(img)
+    if near:
+        existing, dist = near
+        print(f"  skip (DUPLICATE of existing image, dHash distance {dist}): {Path(existing).name}")
+        return False
+
     # Normalize the on-disk extension to one the training loader (torchvision ImageFolder)
     # recognizes. MPO (multi-picture JPEG from cameras/phones) in particular is JPEG bytes
     # under an extension ImageFolder ignores -- so those images would be silently dropped at
@@ -363,6 +418,7 @@ def _stage_image_bytes(data: bytes, *, image_url: str, source_page_url: str | No
         ext = "jpg"
     staging_path = STAGING / f"{sha[:16]}.{ext}"
     staging_path.write_bytes(data)
+    _remember(staging_path, img)   # so a second copy found later in this run is skipped too
 
     # Let the AI classify it now, so review shows the picture + the guess together.
     guess_type, guess_score, guess_scores = ai_guess(classifier, img)

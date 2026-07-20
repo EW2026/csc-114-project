@@ -382,8 +382,10 @@ try:
 
         def __init__(self, save_path="training_curves.png", min_interval=0.3,
                      figsize=(18, 8), affinity=None, class_names=None,
-                     track_params=True, snapshot_every=1, monitor=True, monitor_interval=0.5):
+                     track_params=True, snapshot_every=1, monitor=True, monitor_interval=0.5,
+                     perclass=None):
             super().__init__()
+            self.perclass = perclass   # PerClassStats, for the 5 diagnostic panels
             self.save_path = save_path
             self.min_interval = min_interval        # seconds between redraws (throttle, in child)
             self.figsize = figsize
@@ -553,19 +555,45 @@ try:
                 hb = self._quantiles(self._hidden_dense.bias)
                 ow = self._quantiles(self._output_dense.kernel)
                 ob = keras.ops.convert_to_numpy(self._output_dense.bias).ravel().tolist()
-                bw = bb = None
-                if self._ft:                        # per-step change quantiles (vs last snapshot)
+            except Exception:
+                return  # can't read the head this step -> skip; head instrumentation never breaks training
+            # Backbone-drift is computed in its OWN try. It can fail on some backbones (a var-set
+            # mismatch at fine-tune -- seen on ResNet50), and when it shared the block above that
+            # failure silently killed the HEAD-BIAS send for the entire fine-tune phase, freezing
+            # the "Head output biases" chart at the head cap. Isolated, drift degrades alone.
+            bw = bb = None
+            if self._ft:                            # per-step change quantiles (vs last snapshot)
+                try:
                     cur_w, cur_b = self._backbone_flat()
                     bw = self._rate_quantiles(cur_w, self._bb_w_prev)
                     bb = self._rate_quantiles(cur_b, self._bb_b_prev)
                     self._bb_w_prev, self._bb_b_prev = cur_w, cur_b
-                self._send(("params", x, hw, hb, ow, ob, bw, bb))
-            except Exception:
-                pass  # instrumentation must never break training
+                except Exception:
+                    pass  # backbone-drift panels degrade; the head bias still sends
+            self._send(("params", x, hw, hb, ow, ob, bw, bb))
 
         def on_epoch_end(self, epoch, logs=None):
             self._ensure_proc()
             self._send(("epoch", {k: float(v) for k, v in (logs or {}).items()}))
+            # Forward this epoch's per-class row to the five diagnostic panels. PerClassStats
+            # runs BEFORE this callback (see the callbacks= list in train.py), so its last 8
+            # rows are exactly this epoch's. Costs no extra forward pass -- the numbers already
+            # exist; they were simply being thrown away instead of plotted.
+            pc = getattr(self, "perclass", None)
+            if pc is not None and getattr(pc, "rows", None):
+                n = len(pc.classes)
+                latest = pc.rows[-n:]
+                if len(latest) == n:
+                    import json as _json
+                    self._send(("classrows", {
+                        r["aircraft_class"]: {
+                            "claims": r["val_predicted"] / max(r["val_actual"], 1),
+                            "val_recall": r["val_correct"] / max(r["val_actual"], 1),
+                            "train_recall": r["train_correct"] / max(r["train_actual"], 1),
+                            "weight_delta": r.get("weight_delta"),
+                            "weight_norm": r.get("output_weight_norm"),
+                            "confusion": _json.loads(r.get("val_confusion") or "{}"),
+                        } for r in latest}))
 
         def on_train_end(self, logs=None):
             self._send(("save", self.save_path))

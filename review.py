@@ -19,6 +19,7 @@ import json
 
 import matplotlib.pyplot as plt
 from PIL import Image
+from sqlalchemy import case
 
 from db import (AIRCRAFT_TYPES, NOT_AIRCRAFT, HERE, CandidateImage,
                 APPROVED, PENDING, REJECTED, get_session, init_db)
@@ -45,11 +46,15 @@ def review_pending() -> None:
 
     with get_session() as session:
         pending = (session.query(CandidateImage).filter_by(status=PENDING)
-                   # group by the AI's guessed type, most confident first
-                   .order_by(CandidateImage.ai_type, CandidateImage.ai_type_score.desc().nullslast())
+                   # Pinned rows first: a triage pass (see note) may have pre-vetted specific
+                   # images -- surface those before the bulk so the reviewer is not hunting for
+                   # them. Within each group, still order by the AI's guess, most confident first.
+                   .order_by(case((CandidateImage.note.like("PICK%"), 0),
+                                  (CandidateImage.note.like("SKIP%"), 1), else_=2),
+                             CandidateImage.ai_type, CandidateImage.ai_type_score.desc().nullslast())
                    .all())
         items = [(c.id, c.staging_path, c.width, c.height, c.query, c.source_page_url,
-                  c.image_url, c.target_class, c.ai_type, c.ai_scores) for c in pending]
+                  c.image_url, c.target_class, c.ai_type, c.ai_scores, c.note) for c in pending]
 
     if not items:
         print("No pending candidates. Run search_agent.py first, or everything is reviewed.")
@@ -60,7 +65,8 @@ def review_pending() -> None:
     print(f"Step 2: pick type   {TYPE_LEGEND}   (reject also has [n] not-aircraft)\n")
 
     counts = {APPROVED: 0, REJECTED: 0, "skip": 0}
-    for n, (cid, path, w, h, query, page_url, img_url, target_class, ai_type, ai_scores) in enumerate(items, start=1):
+    for n, (cid, path, w, h, query, page_url, img_url, target_class, ai_type, ai_scores,
+            note) in enumerate(items, start=1):
         abs_path = HERE / path
         try:
             img = Image.open(abs_path).convert("RGB")
@@ -80,6 +86,13 @@ def review_pending() -> None:
         ax.axis("off")
         fig.text(0.5, 0.965, f"[{n}/{len(items)}]  agent searched: {target_class}   ({w}x{h})",
                  ha="center", fontsize=11, fontweight="bold")
+        # Pinned verdict from a triage pass. Green = vetted, take it; red = a trap that scores
+        # WELL on every automatic quality metric (scale models are sharp, well-lit and perfectly
+        # framed; pilot portraits are too) and can only be caught by a human looking at it.
+        if note and note.startswith(("PICK", "SKIP")):
+            good = note.startswith("PICK")
+            fig.text(0.5, 0.037, note, ha="center", fontsize=11, fontweight="bold",
+                     color="#1e8449" if good else "#c0392b")
         fig.text(0.5, 0.94, f"query: {query}", ha="center", fontsize=8, color="#898781")
         if ai_scores:
             # full prediction across every class, highest first

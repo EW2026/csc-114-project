@@ -16,7 +16,7 @@ import datetime as dt
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import String, Integer, DateTime, Float, Boolean, ForeignKey, create_engine
+from sqlalchemy import String, Integer, DateTime, Float, Boolean, Text, ForeignKey, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, relationship
 
 HERE = Path(__file__).parent
@@ -194,6 +194,23 @@ class ClassEpochStat(Base):
     # "how hard is the model still tuning its detector for this class?"
     weight_delta: Mapped[float | None] = mapped_column(Float, nullable=True)
 
+    # WHERE this class's val images actually went, as JSON {"F18": 14, "F14": 5, ...} -- i.e. one
+    # row of the confusion matrix. The counts above say a class was missed; only this says what it
+    # was mistaken FOR, and the misses are not symmetric: F-16 was called F-18 fourteen times while
+    # F-18 was called F-16 once. Without this the leak is invisible and you end up guessing at
+    # causes (background? paint? too little data?) instead of reading the pair off the matrix.
+    val_confusion: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # The class's own output-layer bias and weight norm, per epoch. The live GUI has always PLOTTED
+    # these and then thrown them away, so nothing could be compared across runs -- when the bias
+    # curves looked different from previous runs there was no way to check, because no previous run
+    # had recorded them. weight_delta above says how FAST the row is moving; these say where it
+    # actually IS. Read them with the scale in mind: the whole bias spread is ~0.05 while the median
+    # top-2 logit margin is ~5.8, so biases are a direction-of-travel signal, not a mechanism -- a
+    # 0.05 bias swing cannot flip a prediction. The weight norm is the load-bearing one.
+    output_bias: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_weight_norm: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     run: Mapped["TrainingRun"] = relationship(back_populates="class_stats")
 
     def __repr__(self) -> str:
@@ -274,7 +291,10 @@ def _class_stat_rows(rows, *, run_id=None, fold=None):
                            val_correct=r["val_correct"], train_actual=r["train_actual"],
                            train_predicted=r["train_predicted"], train_correct=r["train_correct"],
                            train_loss=r.get("train_loss"), val_loss=r.get("val_loss"),
-                           weight_delta=r.get("weight_delta"))
+                           weight_delta=r.get("weight_delta"),
+                           val_confusion=r.get("val_confusion"),
+                           output_bias=r.get("output_bias"),
+                           output_weight_norm=r.get("output_weight_norm"))
             for r in rows]
 
 
@@ -402,6 +422,12 @@ def _ensure_columns() -> None:
                 conn.execute(text("ALTER TABLE class_epoch_stats ADD COLUMN train_loss FLOAT"))
             if "val_loss" not in cols:
                 conn.execute(text("ALTER TABLE class_epoch_stats ADD COLUMN val_loss FLOAT"))
+            if "val_confusion" not in cols:
+                conn.execute(text("ALTER TABLE class_epoch_stats ADD COLUMN val_confusion TEXT"))
+            if "output_bias" not in cols:
+                conn.execute(text("ALTER TABLE class_epoch_stats ADD COLUMN output_bias FLOAT"))
+            if "output_weight_norm" not in cols:
+                conn.execute(text("ALTER TABLE class_epoch_stats ADD COLUMN output_weight_norm FLOAT"))
 
     if "candidate_images" not in tables:
         return

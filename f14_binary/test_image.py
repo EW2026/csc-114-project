@@ -33,6 +33,7 @@ from PIL import Image
 
 from db import ManualTest, get_session, init_db
 from common import letterbox_resize  # same preprocessing as training
+from machine_learning import IMG_SIZE  # pinned to what f14_classifier.keras was trained at
 from visualize import INK, INK2, MUTED, SURFACE, TRAIN, VAL
 
 MODEL_PATH = Path(__file__).parent / "f14_classifier.keras"
@@ -56,7 +57,7 @@ def pick_files() -> list[str]:
 
 def f14_probability(model, pil_img) -> float:
     """P(image is an F-14). Model outputs sigmoid where 0=F14, 1=Other."""
-    arr = np.asarray(letterbox_resize(pil_img), dtype="float32")[None, ...]
+    arr = np.asarray(letterbox_resize(pil_img, IMG_SIZE), dtype="float32")[None, ...]
     p_other = float(model.predict(arr, verbose=0)[0][0])
     return 1.0 - p_other
 

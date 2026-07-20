@@ -32,3 +32,33 @@ class_learning*.png
 staging/
 # Images pulled OUT of the dataset for quality reasons (recoverable, not shipped)
 rejected/
+
+# Per-epoch per-class stats, flushed live so a run can be inspected WHILE it runs
+live_class_stats.csv
+
+# Experiment archives + analysis output: kept LOCALLY for retrieval, never pushed.
+# (These are the per-epoch CSVs and montages from each k-fold; ~20MB and growing.)
+runs/
+analysis/out/
+
+# More images pulled OUT of the dataset (like rejected/ above): bad-quality and
+# near-duplicate bins, manual-relabel staging, and the mono F-14s held back until
+# RandomGrayscale is in the pipeline. All recoverable, none shipped.
+quarantine_bad/
+quarantine_dupes/
+relabel_manual/
+deferred_grayscale/
+
+# Perceptual-dedup caches -- regenerated from the dataset by perceptual.py.
+dhash_bits.npy
+dhash_cache.csv
+dhash_clusters.pkl
+dhash_meta.pkl
+
+# Diagnostic outputs from the k-fold / consensus analysis (regenerable).
+live_val_predictions.csv
+f18_byfold.json
+core61.txt
+core61_manifest.csv
+samples_test_eval.png
+*.logclear
